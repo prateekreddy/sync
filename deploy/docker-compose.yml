@@ -42,6 +42,8 @@ x-redis-env: &redis-env
   REDIS_HOST: ${REDIS_HOST:-plane-redis}
   REDIS_PORT: ${REDIS_PORT:-6379}
   REDIS_URL: ${REDIS_URL:-redis://plane-redis:6379/}
+  REDIS_SSL_CERT_REQS: ${REDIS_SSL_CERT_REQS:-required}
+  REDIS_SSL_CA_CERTS: ${REDIS_SSL_CA_CERTS:-}
 
 x-minio-env: &minio-env
   MINIO_ROOT_USER: ${AWS_ACCESS_KEY_ID:?run ./gen-env.sh first}
@@ -68,6 +70,9 @@ x-proxy-env: &proxy-env
   LISTEN_HTTPS_PORT: ${LISTEN_HTTPS_PORT:-443}
   BUCKET_NAME: ${AWS_S3_BUCKET_NAME:-uploads}
   SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+  # Which upstream hops Plane's proxy believes X-Forwarded-For from (v1.4+).
+  # Upstream's default trusts everyone; .env narrows it to the docker network.
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-0.0.0.0/0}
 
 x-mq-env: &mq-env
   RABBITMQ_HOST: ${RABBITMQ_HOST:-plane-mq}
@@ -96,6 +101,10 @@ x-app-env: &app-env
   # agent at roughly a dozen claims a minute and starts returning 429 under any
   # burst. The limit is per token and this is your own instance, so raise it.
   API_KEY_RATE_LIMIT: ${API_KEY_RATE_LIMIT:-300/minute}
+  # Per-client-IP throttle on sign-in/sign-up/magic-code (v1.4.3+), and how many
+  # proxy hops sit in front of the API when working out that client IP.
+  AUTHENTICATION_RATE_LIMIT: ${AUTHENTICATION_RATE_LIMIT:-10/minute}
+  NUM_PROXIES: ${NUM_PROXIES:-}
   MINIO_ENDPOINT_SSL: ${MINIO_ENDPOINT_SSL:-0}
   LIVE_SERVER_SECRET_KEY: ${LIVE_SERVER_SECRET_KEY}
   WEBHOOK_ALLOWED_IPS: ${WEBHOOK_ALLOWED_IPS:-}
@@ -105,7 +114,7 @@ x-app-env: &app-env
 services:
   web:
     <<: *plane-svc
-    image: makeplane/plane-frontend:${APP_RELEASE:-v1.3.1}
+    image: makeplane/plane-frontend:${APP_RELEASE:-v1.5.0}
     restart: unless-stopped
     deploy:
       replicas: ${WEB_REPLICAS:-1}
@@ -113,7 +122,7 @@ services:
 
   space:
     <<: *plane-svc
-    image: makeplane/plane-space:${APP_RELEASE:-v1.3.1}
+    image: makeplane/plane-space:${APP_RELEASE:-v1.5.0}
     restart: unless-stopped
     deploy:
       replicas: ${SPACE_REPLICAS:-1}
@@ -121,7 +130,7 @@ services:
 
   admin:
     <<: *plane-svc
-    image: makeplane/plane-admin:${APP_RELEASE:-v1.3.1}
+    image: makeplane/plane-admin:${APP_RELEASE:-v1.5.0}
     restart: unless-stopped
     deploy:
       replicas: ${ADMIN_REPLICAS:-1}
@@ -129,7 +138,8 @@ services:
 
   live:
     <<: *plane-svc
-    image: makeplane/plane-live:${APP_RELEASE:-v1.3.1}
+    stop_grace_period: 30s
+    image: makeplane/plane-live:${APP_RELEASE:-v1.5.0}
     restart: unless-stopped
     environment:
       <<: [*live-env, *redis-env]
@@ -139,7 +149,7 @@ services:
 
   api:
     <<: *plane-svc
-    image: makeplane/plane-backend:${APP_RELEASE:-v1.3.1}
+    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.0}
     restart: unless-stopped
     command: ./bin/docker-entrypoint-api.sh
     deploy:
@@ -158,7 +168,7 @@ services:
 
   worker:
     <<: *plane-svc
-    image: makeplane/plane-backend:${APP_RELEASE:-v1.3.1}
+    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.0}
     restart: unless-stopped
     command: ./bin/docker-entrypoint-worker.sh
     deploy:
@@ -171,7 +181,7 @@ services:
 
   beat-worker:
     <<: *plane-svc
-    image: makeplane/plane-backend:${APP_RELEASE:-v1.3.1}
+    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.0}
     restart: unless-stopped
     command: ./bin/docker-entrypoint-beat.sh
     deploy:
@@ -184,7 +194,7 @@ services:
 
   migrator:
     <<: *plane-svc
-    image: makeplane/plane-backend:${APP_RELEASE:-v1.3.1}
+    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.0}
     restart: on-failure
     command: ./bin/docker-entrypoint-migrator.sh
     volumes:
@@ -235,7 +245,9 @@ services:
 
   plane-minio:
     <<: *plane-svc
-    image: minio/minio:${MINIO_VERSION:-latest}
+    # minio/minio is gone from Docker Hub; upstream Plane moved to this MinIO
+    # fork in v1.4.3. Same on-disk format and command.
+    image: docker.io/pgsty/silo:${MINIO_VERSION:-RELEASE.2026-09-16T00-00-00Z}
     restart: unless-stopped
     command: server /export --console-address ":9090"
     environment:
@@ -245,7 +257,7 @@ services:
 
   proxy:
     <<: *plane-svc
-    image: makeplane/plane-proxy:${APP_RELEASE:-v1.3.1}
+    image: makeplane/plane-proxy:${APP_RELEASE:-v1.5.0}
     restart: unless-stopped
     environment:
       <<: *proxy-env

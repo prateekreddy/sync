@@ -230,7 +230,7 @@ GATEWAY_PUBLIC_URL=${GATEWAY_URL}
 TRUST_PROXY=${TRUST_PROXY}
 
 # ── Plane ────────────────────────────────────────────────────────────────────
-APP_RELEASE=v1.3.1
+APP_RELEASE=v1.5.0
 # Per API token. Plane defaults to 60/minute, which is sized for a human in a
 # browser rather than many agents making several calls per claim.
 API_KEY_RATE_LIMIT=300/minute
