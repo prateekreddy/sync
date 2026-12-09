@@ -67,6 +67,9 @@ services:
         PGPASSWORD="$$GATEWAY_DB_PASSWORD" psql -U agent_gw -d gateway -qtA \
           -c "select 'schema level: ' || coalesce(max(filename), 'none') from schema_migration"
     networks: [plane]
+    logging: &log-rotate
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
 
   # ── the gateway ──────────────────────────────────────────────────────────
   #
@@ -85,6 +88,7 @@ services:
         GIT_SHA: ${GIT_SHA:-}
         BUILD_TIME: ${BUILD_TIME:-}
     profiles: ["gateway"]
+    logging: *log-rotate
     # Plane's webhook SSRF allowlist matches on hostname, so this name has to
     # agree with WEBHOOK_ALLOWED_HOSTS.
     hostname: gateway

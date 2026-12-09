@@ -28,6 +28,11 @@ include:
 x-plane: &plane-svc
   networks: [plane]
   profiles: ["plane"]
+  # Docker's json-file driver never rotates by default; the worker alone reached
+  # ~900 MB in two weeks. 3 x 50 MB per container is plenty for debugging.
+  logging: &log-rotate
+    driver: json-file
+    options: { max-size: "50m", max-file: "3" }
 
 x-db-env: &db-env
   PGHOST: ${PGHOST:-plane-db}
@@ -101,6 +106,12 @@ x-app-env: &app-env
   # agent at roughly a dozen claims a minute and starts returning 429 under any
   # burst. The limit is per token and this is your own instance, so raise it.
   API_KEY_RATE_LIMIT: ${API_KEY_RATE_LIMIT:-300/minute}
+  # Plane writes one api_activity_logs row per API-key request, full response
+  # body included, and keeps them 14 days by default. Here nearly every such
+  # request is the gateway paging the board, ~2.3 GB/day — 14 days of that
+  # filled a 45 GB disk (2026-12-09). Plane has no switch to stop logging, only
+  # this window. 0 would delete everything on each daily run.
+  API_ACTIVITY_LOG_RETENTION_DAYS: ${API_ACTIVITY_LOG_RETENTION_DAYS:-1}
   # Per-client-IP throttle on sign-in/sign-up/magic-code (v1.4.3+), and how many
   # proxy hops sit in front of the API when working out that client IP.
   AUTHENTICATION_RATE_LIMIT: ${AUTHENTICATION_RATE_LIMIT:-10/minute}
