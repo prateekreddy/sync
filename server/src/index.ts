@@ -4,7 +4,7 @@ import { setLogger } from './log.js';
 import { sweepExpired } from './lease.js';
 import { drainMirrors } from './drain.js';
 import { reconcileLeases } from './revoke.js';
-import { mirrorReturn } from './mirror.js';
+import { heldIn, mirrorReturn } from './mirror.js';
 import { PlaneClient } from './plane.js';
 import { PlaneMcp } from './planemcp.js';
 import type { EvidencePolicy } from './evidence.js';
@@ -13,11 +13,39 @@ import { registerRoutes } from './routes.js';
 import { trustProxyFromEnv } from './trustproxy.js';
 import { DEFAULT_THRESHOLDS, reviewAll } from './review.js';
 import { reconcileAll } from './reconcile.js';
+import { annotatedProjects, ModeGuard } from './modes.js';
 
 function required(name: string): string {
   const v = process.env[name];
   if (!v) throw new Error(`${name} is not set`);
   return v;
+}
+
+/**
+ * A number from the environment, or a refusal to start.
+ *
+ * `Number('30s')` is NaN, and `setInterval(fn, NaN)` fires every millisecond:
+ * a typo in SWEEP_INTERVAL_MS became a sweep in a tight loop against Plane. A
+ * bad value now stops the boot, which is the one moment somebody is watching.
+ */
+function numberFromEnv(name: string, fallback: number, min = 0): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < min) {
+    throw new Error(`${name}="${raw}" is not a number of at least ${min}`);
+  }
+  return n;
+}
+
+/** One of a closed set of words, or a refusal to start. */
+function wordFromEnv<T extends string>(name: string, allowed: readonly T[], fallback: T): T {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (!(allowed as readonly string[]).includes(raw)) {
+    throw new Error(`${name}="${raw}" is not one of: ${allowed.join(', ')}`);
+  }
+  return raw as T;
 }
 
 const pool = createPool();
@@ -26,6 +54,10 @@ const plane = new PlaneClient(
   required('PLANE_API_KEY'),
   required('PLANE_WORKSPACE_SLUG'),
 );
+// Every write this client sends asks first what the project permits. Installed
+// before anything can call `as()`, which shares it. See modes.ts.
+const modeGuard = new ModeGuard(pool, plane);
+plane.guardWith((w) => modeGuard.check(w));
 
 /**
  * Plane's own MCP server, hosted here rather than on the agent boxes.
@@ -83,8 +115,14 @@ registerRoutes(app, {
   planeWebUrl: process.env['WEB_URL'],
   // Agents close their own work and humans audit afterwards. Flip this to run a
   // stricter policy without touching the lease logic.
-  evidencePolicy: (process.env['REQUIRE_EVIDENCE'] as EvidencePolicy | undefined) ?? 'warn',
+  // Checked, not cast. REQUIRE_EVIDENCE=true read as valid, matched neither
+  // 'refuse' nor 'off', and so ran as 'warn' — the operator who asked for the
+  // strict policy got the lenient one and no sign of it.
+  evidencePolicy: wordFromEnv<EvidencePolicy>('REQUIRE_EVIDENCE', ['warn', 'refuse', 'off'], 'warn'),
   allowAgentClose: (process.env.ALLOW_AGENT_CLOSE ?? 'true') === 'true',
+  // A completion citing a pull request that is still open lands in review rather
+  // than done. AUTO_REVIEW=off makes that explicit-only.
+  autoReview: (process.env.AUTO_REVIEW ?? 'on') !== 'off',
   // How to ask GitHub whether a cited artefact exists. Null when nothing is
   // configured, and every citation is then reported as `unchecked` rather than
   // quietly treated as fine.
@@ -98,7 +136,7 @@ registerRoutes(app, {
  * as available. Its only job is to stop a dead agent's item from sitting in
  * "In Progress" forever with an assignee that is never coming back.
  */
-const SWEEP_MS = Number(process.env.SWEEP_INTERVAL_MS ?? 30_000);
+const SWEEP_MS = numberFromEnv('SWEEP_INTERVAL_MS', 30_000, 1_000);
 
 async function sweep(): Promise<void> {
   try {
@@ -147,7 +185,20 @@ async function sweep(): Promise<void> {
   }
 }
 
-const timer = setInterval(() => void sweep(), SWEEP_MS);
+/**
+ * One sweep at a time. The interval fires whether or not the last pass has
+ * finished, and a pass against a slow Plane takes longer than thirty seconds —
+ * so they stacked, each listing every project with a lease, each spending the
+ * rate limit the others were waiting on.
+ */
+let sweeping = false;
+const timer = setInterval(() => {
+  if (sweeping) return;
+  sweeping = true;
+  void sweep().finally(() => {
+    sweeping = false;
+  });
+}, SWEEP_MS);
 
 /**
  * The structural review, on its own clock.
@@ -161,7 +212,7 @@ const timer = setInterval(() => void sweep(), SWEEP_MS);
  * switched on is one more thing nobody does — which is the exact failure this
  * addresses.
  */
-const REVIEW_MS = Number(process.env.REVIEW_INTERVAL_MS ?? 6 * 60 * 60 * 1000);
+const REVIEW_MS = numberFromEnv('REVIEW_INTERVAL_MS', 6 * 60 * 60 * 1000, 60_000);
 const REVIEW_ON = (process.env.REVIEW ?? 'on') !== 'off';
 const REVIEW_THRESHOLDS = {
   maxRootless: Number(process.env.REVIEW_MAX_ROOTLESS ?? DEFAULT_THRESHOLDS.maxRootless),
@@ -171,7 +222,10 @@ const REVIEW_THRESHOLDS = {
 
 async function review(): Promise<void> {
   try {
-    for (const r of await reviewAll(plane, REVIEW_THRESHOLDS)) {
+    // Read once per pass. If it cannot be read the pass is skipped, rather than
+    // run over projects it might not be allowed to touch.
+    const restricted = await annotatedProjects(pool);
+    for (const r of await reviewAll(plane, REVIEW_THRESHOLDS, heldIn(pool), restricted)) {
       // Logged on every pass, including the quiet ones. These numbers are the
       // only evidence the thresholds were ever chosen well, and they were picked
       // as starting points rather than measured.
@@ -214,7 +268,7 @@ const reviewTimer = REVIEW_ON ? setInterval(() => void review(), REVIEW_MS) : nu
  * background pass that writes to Plane without an agent asking — and an operator
  * turning that off should not have to discover a second flag.
  */
-const RECONCILE_MS = Number(process.env.RECONCILE_INTERVAL_MS ?? 15 * 60 * 1000);
+const RECONCILE_MS = numberFromEnv('RECONCILE_INTERVAL_MS', 15 * 60 * 1000, 60_000);
 
 /**
  * Repair, separately from detect.
@@ -246,7 +300,8 @@ async function reconciliation(): Promise<void> {
     reconcileDryRun = false;
   }
   try {
-    for (const r of await reconcileAll(plane, pool, { repair })) {
+    const restricted = await annotatedProjects(pool);
+    for (const r of await reconcileAll(plane, pool, { repair, restricted })) {
       const total = r.drift.length;
       // Quiet passes are logged too, at debug: the interesting number over time
       // is how often this finds nothing, and a check that only speaks when it

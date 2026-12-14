@@ -248,7 +248,7 @@ have waited.
 `alreadyLinked` and `conflicts`, and says plainly that a conflicting relation is
 still in force and that `unlink` is what removes it.
 
-## Agent surface (17 tools)
+## Agent surface (20 tools)
 
 | Tool | Why it exists |
 |---|---|
@@ -261,13 +261,16 @@ still in force and that `unlink` is what removes it.
 | `claim` | Atomic. Takes a filter *or* an id — `next`-then-`claim` is a TOCTOU race, so claim-by-filter must be one call. |
 | `heartbeat` | **Not a tool.** Extends TTL, requires epoch, and is reachable only as `POST /v1/heartbeat`. The plugin's monitor calls it from outside the session, so an agent never has to; it stays on the HTTP surface for clients running without the plugin. Listing it as a tool taught agents to call something that is not there. |
 | `release` | Back to the pool, with a reason. Requires epoch. |
-| `complete` | Terminal, with outcome + refs. Requires epoch. |
+| `complete` | Terminal, with outcome + refs. Requires epoch. `ending` says where the item lands: done, review, or open. See "Finished is not the same as closed". |
 | `link` | Typed edge over Plane's own vocabulary — `blocking`, `blocked_by`, `duplicate`, `relates_to`. Plane accepts anything else and silently ignores it, so the set is fixed here rather than passed through. |
 | `constrain` | A discovery that is a requirement on existing work, not new work. Writes it into the named items' acceptance criteria and optionally opens the proof `blocked_by` them. See "Discoveries are usually constraints". |
 | `unlink` | Takes a `blocked_by` back. Plane's API cannot delete a relation at any version, so this retracts: the gate stops honouring the edge, Plane keeps drawing it, and a comment on the item says so. See "A relation you cannot delete". |
+| `notes` | An entry in the "Agent notes" block at the foot of a description, written under the item's lock with everything above the block returned byte for byte. The one description edit a project kept by hand permits. See "Projects kept by hand". |
 | `held` | What am I holding? The first call after a restart, so a resumed agent does not re-claim. |
 | `why` | The gate's own reasons for withholding an item. The reasons were always computed and thrown away, which made "`next` returned nothing" unanswerable. |
 | `tree` | The sub-tree with lease state. Plane holds the parent links and the gateway holds the leases, so only here can "what is left" mean "not done *and* not already being worked". |
+| `intake` | The requests waiting in Plane's intake. Plane hides a submission from its work-item listing, single read and search until it is accepted, so without this no agent can see one. |
+| `triage` | Decide one intake request: accept, duplicate, snooze — or decline, which asks a person. Written as the gateway's account, because Plane applies an intake decision only for a project admin. |
 | `history` | Claims, lapses, and how the last attempt ended. An item three agents timed out on is underspecified, and that is invisible on the item itself. |
 
 `link` is what makes this a memory substrate rather than a list: agent working A
@@ -892,6 +895,52 @@ The project list is cached per agent for 60s, since this now sits in front of ev
 project-scoped read. The bounded failure is an agent removed from a project keeping
 read access for up to a minute; `revoke` kills a token outright and is not cached.
 
+## Finished is not the same as closed
+
+Reported from the board: *"when I finish working on an issue but it's still waiting
+for review, it resets to Todo with nobody assigned. So it looks like nobody is
+working on it."*
+
+A lease could end three ways and all three were wrong for that item. `complete`
+with `close: true` called an unmerged pull request Done. `close: false`, `release`
+and expiry all returned it to Todo with its pre-claim assignees, which for most
+items is nobody — and since the gate then saw an ordinary ready item, `next`
+offered the finished work to the next agent. `ALLOW_AGENT_CLOSE=false`, the knob
+described as "humans audit afterwards", took that second path for every completion.
+
+The missing primitive was the ending itself. `close` was a boolean standing in for
+a three-valued thing (`ending.ts`): **done**, **review**, **open**. Review parks
+the item in a `started`-group state named In Review, under the name the claim put
+on it, with the lease ended.
+
+Four places had to agree, which is why "the review state" is defined once
+(`isReviewState` in `plane.ts`):
+
+- **Where the completion lands.** Created on demand if the project has none, as
+  the gateway's account, since Plane lets only a project admin add a state. If it
+  cannot be created the item stays In Progress under its author — still truer
+  than Todo.
+- **Where a claim must not land.** `stateByGroup('started')` took the first state
+  Plane listed in the group, so on a board with In Review ahead of In Progress a
+  claim moved the item to *review*.
+- **The gate.** The state is in `started`, so it was already withheld; the reason
+  now says it is waiting on a reviewer, and `board`/`tree` count it as `inReview`
+  rather than `blocked`.
+- **Reconciliation.** An ended lease, a started state and our own assignee is the
+  definition of `staleAssignee`, whose repair returns the item to the pool. Left
+  alone, the gateway would have undone every handover fifteen minutes later.
+
+**The default is derived, not requested.** `complete` has just asked GitHub about
+the citations, so it knows when a cited pull request is still open, and lands the
+item in review without being told (`AUTO_REVIEW=off` to make it explicit-only).
+Same argument as module inheritance: a board that is only right when the agent
+remembers an argument is a board that is wrong at scale.
+
+**What it does not do** is close the item when the pull request merges. A person
+closes it, or drags it back. The citation table records each open pull request, so
+a sweep that re-asks GitHub about items in review is the obvious next step — it is
+not built, and until it is, In Review empties only by hand.
+
 ## Settled
 
 - **Agents close their own work**, humans audit afterwards (`ALLOW_AGENT_CLOSE`).
@@ -902,3 +951,46 @@ read access for up to a minute; `revoke` kills a token outright and is not cache
 
 - No decay or curation of stale captures; dedup-on-write is the only hedge.
 - The gateway serves work but does not dispatch it.
+
+## Projects kept by hand
+
+Some Plane projects are maintained by people, and agents working there must not
+clutter them. `cli project-mode <project> annotate` restricts one: agents may
+comment, change state (never to Cancelled, and without a lease, since there are
+none there) and keep the notes block; nothing else.
+
+The decision is made once, by what a write *does*. Every gateway write to Plane
+goes through `PlaneClient`, which describes it as a `Write` (its effects —
+`create`, `state`, `assign`, `label`, `describe`, `notes`, `comment`, `relate`,
+`membership`, `structure`, … — plus any other items it reaches) and asks
+`ModeGuard.check` before sending. The Plane tool policy describes each call it
+forwards to Plane's MCP server the same way and asks the same check; an upstream
+tool it does not recognise is `other`, which a restricted project refuses. So the
+routes, the outbox drain, the review and reconciliation sweeps, and any write
+path added later are covered without a check of their own.
+
+On top of that, and only for clearer refusals: the gateway operations whose
+purpose is the lease or the board's shape (`capture`, `decompose`, `gather`,
+`triage`, `next`, `claim`, `link`, `constrain`, `unlink`) are refused at the door
+for a restricted project; the review and reconciliation sweeps skip it; `board`
+reports its mode and no drift. A claim also checks the mode inside its own SQL,
+so a claim racing an operator's switch cannot land.
+
+Fails closed: an unreadable mode, a state that cannot be placed, or a target
+whose project cannot be determined refuses the write. Reaching *into* a
+restricted project from an open one — a relation, a parent, a cycle or module
+membership naming one of its items — is refused too, found by asking Plane
+whether the item is in each restricted project (cached; an install with none
+pays one query per write and no Plane calls).
+
+Switching a project to annotate refuses while anything there is held or still
+owes a board write. `--force` revokes those leases with a reason the agent is
+told, queues the write that puts each item back as it was found, waits for the
+gateway's drain to make it, and then switches.
+
+Not covered: a person editing the description in Plane's UI at the moment an
+agent writes notes. The item lock orders gateway writers only, and Plane CE has
+no precondition on update, so one of the two edits can be lost. The notes block
+is found by its heading text (`<h3>Agent notes</h3>`, last occurrence), which
+Plane's editor keeps; if a person deletes the heading, the next entry starts a
+new block rather than overwriting anything.

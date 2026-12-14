@@ -1,7 +1,7 @@
 ---
 description: What is in flight, what landed, what is stuck
 argument-hint: "[project] [since, e.g. yesterday or 3d]"
-allowed-tools: ["mcp__plugin_sync_sync__find", "mcp__plugin_sync_sync__board", "mcp__plugin_sync_sync__why"]
+allowed-tools: ["mcp__plugin_sync_sync__find", "mcp__plugin_sync_sync__board", "mcp__plugin_sync_sync__why", "mcp__plugin_sync_sync__intake", "mcp__sync__find", "mcp__sync__board", "mcp__sync__why", "mcp__sync__intake"]
 ---
 
 # Standup
@@ -11,12 +11,16 @@ model could assemble this from `find` and `board` unprompted; the point of the
 command is that it comes out the same shape every time, so a change between two
 mornings means the work changed rather than the summary did.
 
+The tools below are named `mcp__plugin_sync_sync__*` when the plugin's own server
+is signed in, and `mcp__sync__*` on a box connected with `sync-connect`. They are
+the same tools; use whichever set this session has.
+
 Default to the last 24 hours. If they gave a period, use it. If they named a
 project, scope to it; otherwise use the default project.
 
 ## Gather
 
-Four calls, in parallel — none depends on another:
+These calls, in parallel — none depends on another:
 
 1. **In flight** — `find(holder: "any")`. Who is holding what, and `expiresAt`.
 2. **Landed** — `find(stateGroup: "completed")`, then keep rows whose `updatedAt`
@@ -24,7 +28,12 @@ Four calls, in parallel — none depends on another:
 3. **Stuck** — `find(labels: ["blocked"])` and `find(labels: ["needs-human"])`.
    The second is applied by the gateway itself, on structural review and after
    repeated expiry, so it is work that has already been escalated to a person.
-4. **The rollup** — `board`, for totals per module and whether the project has
+4. **Waiting on a person** — `board`'s `inReview` count, and the rows from
+   `find(stateGroup: "started", holder: "none")` whose state is In Review. This is
+   finished work nobody has accepted yet: list it with its assignee, oldest first.
+   If `board` reports `intakeWaiting`, call `intake` and list those too — requests
+   from outside the team that nobody has answered.
+5. **The rollup** — `board`, for totals per module and whether the project has
    any shape.
 
 ## The caveat that must not be dropped

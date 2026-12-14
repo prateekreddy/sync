@@ -113,7 +113,7 @@ describe('a failed write is remembered', () => {
       workItemId: id,
       actor,
       outcome: 'did the thing',
-      close: true,
+      ending: 'done',
     });
 
     expect((await owed(id)).pending_mirror?.kind).toBe('complete');
@@ -128,7 +128,7 @@ describe('a failed write is remembered', () => {
       workItemId: id,
       actor,
       outcome: 'did the thing',
-      close: true,
+      ending: 'done',
     });
 
     expect((await owed(id)).pending_mirror).toBeNull();
@@ -156,7 +156,7 @@ describe('the drain replays it', () => {
 
     planeDown = true;
     await mirrorComplete(fakePlane(), pool, {
-      projectId: PROJECT, workItemId: id, actor, outcome: 'did the thing', close: true,
+      projectId: PROJECT, workItemId: id, actor, outcome: 'did the thing', ending: 'done',
     });
     expect(updates).toHaveLength(0);
 
@@ -176,7 +176,7 @@ describe('the drain replays it', () => {
     await complete(pool, { workItemId: id, holder: HOLDER, epoch: 1, reason: 'shipped in abc123' });
     planeDown = true;
     await mirrorComplete(fakePlane(), pool, {
-      projectId: PROJECT, workItemId: id, actor, outcome: 'shipped in abc123', close: true,
+      projectId: PROJECT, workItemId: id, actor, outcome: 'shipped in abc123', ending: 'done',
     });
 
     planeDown = false;

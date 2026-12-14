@@ -53,6 +53,8 @@ import {
   type GitHubConfig,
 } from './ghcheck.js';
 import { gather } from './gather.js';
+import { intakeQueue, triage } from './intake.js';
+import { chooseEnding } from './ending.js';
 import { decompose } from './decompose.js';
 import { GatewayError, HTTP_STATUS, RECOVERY, recoveryFor } from './errors.js';
 import * as lease from './lease.js';
@@ -68,7 +70,9 @@ import { tree } from './tree.js';
 import { parseFields } from './view.js';
 import { handleMcpHttp } from './mcphttp.js';
 import { rankAcross, searchItems } from './textsearch.js';
-import { callTool, listTools } from './tools.js';
+import { callTool, listTools, withoutForgedGrants } from './tools.js';
+import { annotateRefusal, modeOf, NEEDS_FULL_MODE } from './modes.js';
+import { writeNotes } from './notes.js';
 import {
   BoardQuery,
   CaptureBody,
@@ -77,8 +81,11 @@ import {
   GatherBody,
   CompleteBody,
   HeartbeatBody,
+  IntakeQuery,
+  TriageBody,
   HistoryQuery,
   ConstrainBody,
+  NotesBody,
   LinkBody,
   UnlinkBody,
   FindQuerySchema,
@@ -92,8 +99,16 @@ import {
 export interface Deps {
   pool: Pool;
   plane: PlaneClient;
-  /** Agents may close their own work; humans audit afterwards. */
+  /**
+   * Agents may close their own work. When false a completion lands in review
+   * instead of done, and a person closes it.
+   */
   allowAgentClose: boolean;
+  /**
+   * Land a completion in review, unasked, when a pull request it cites is still
+   * open. On unless set false. See ending.ts.
+   */
+  autoReview?: boolean | undefined;
   /**
    * What to do about a completion citing nothing checkable.
    * 'warn' records it and labels the item; 'refuse' rejects the call.
@@ -332,6 +347,42 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    */
   const canRead = (actor: Actor, projectId: string): Promise<void> =>
     assertCanRead(plane, actor, projectId);
+
+  /**
+   * The same boundary for the tools that write: capture, decompose, link,
+   * constrain, unlink.
+   *
+   * These had no check at all, so a token whose Plane user was not a member of a
+   * project could still file items into it, relate its items and retract its
+   * blockers by naming the project id.
+   *
+   * One exception, and it is the operator's own: a token issued from the CLI
+   * without `--plane-token` has no Plane user to check against and writes as the
+   * gateway's service account. It could never claim or read (those refuse it),
+   * but it has always been able to capture, and refusing that here would turn a
+   * hardening fix into a reconfiguration for whoever runs one. Every token minted
+   * through sign-in or provision.sh carries an identity and is checked.
+   */
+  const canWrite = (actor: Actor, projectId: string): Promise<void> =>
+    actor.planeToken ? assertCanRead(plane, actor, projectId) : Promise.resolve();
+
+  /**
+   * Gateway operations a project kept by hand does not allow, refused at the
+   * door with the reason (modes.ts). After authentication, so an anonymous
+   * caller learns nothing about a project from the answer.
+   */
+  app.addHook('preHandler', async (req) => {
+    const route = req.routeOptions?.url;
+    if (!route || !NEEDS_FULL_MODE.has(route)) return;
+    const src = (req.method === 'GET' ? req.query : req.body) as Record<string, unknown> | undefined;
+    const projectId = src?.['projectId'];
+    // Absent or malformed: the route's own schema says so.
+    if (typeof projectId !== 'string') return;
+    await actorOf(req);
+    if ((await modeOf(pool, projectId)) !== 'annotate') return;
+    await plane.projectIdentifier(projectId).catch(() => undefined);
+    throw annotateRefusal(plane.identifierFor(projectId), route.replace('/v1/', ''), { projectId });
+  });
 
   app.setErrorHandler((err: unknown, req, reply) => {
     if (err instanceof GatewayError) {
@@ -599,6 +650,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
           ...(q.state ? { state: q.state } : {}),
         },
         agentDefault: defaultAgentLabel(client),
+        client: { name: client.clientName, redirectUri: q.redirect_uri },
         ...(deps.planeWebUrl ? { planeUrl: deps.planeWebUrl } : {}),
       }),
     );
@@ -654,7 +706,15 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       return reply.status(429).type('text/html').send(
         consentPage({
           action: '/oauth/authorize',
-          hidden: form as unknown as Record<string, string>,
+          // Only what the flow needs to continue. This echoed the whole form,
+          // which put the Plane token the user had just typed into the page
+          // source as a hidden input.
+          hidden: {
+            client_id: form.client_id,
+            redirect_uri: form.redirect_uri,
+            code_challenge: form.code_challenge,
+            ...(form.state ? { state: form.state } : {}),
+          },
           error: 'Too many attempts from this address. Wait a minute and try again.',
         }),
       );
@@ -692,6 +752,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
           // The name they actually used, not a fresh default: a retry after a
           // bad Plane token should not silently rename the agent they chose.
           agentDefault: agent,
+          client: { name: client.clientName, redirectUri: form.redirect_uri },
           error: err instanceof GatewayError ? err.message : 'Could not issue a token.',
           ...(deps.planeWebUrl ? { planeUrl: deps.planeWebUrl } : {}),
         }),
@@ -948,6 +1009,11 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   app.post('/v1/capture', async (req) => {
     const actor = await actorOf(req);
     const input = CaptureBody.parse(req.body);
+    // Writes are checked at the door like reads. They were not, and `plane.as`
+    // of a token with no Plane identity is the gateway's own account — so a
+    // token that was refused every read could still create items in any project
+    // by naming its id.
+    await canWrite(actor, input.projectId);
     // Created as the agent, so Plane's own activity log names the real author.
     // The session comes off the header rather than the body: it decides only
     // which of this holder's items the provenance points at, and it is not
@@ -962,15 +1028,36 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   app.post('/v1/decompose', async (req) => {
     const actor = await actorOf(req);
     const b = DecomposeBody.parse(req.body);
+    await canWrite(actor, b.projectId);
     return decompose(plane.as(actor.planeToken), pool, actor, b);
   });
 
   // ── gather ───────────────────────────────────────────────────────────────
   app.post('/v1/gather', async (req) => {
     const actor = await actorOf(req);
-    const b = GatherBody.parse(req.body);
+    const b = withoutForgedGrants(req.headers, GatherBody.parse(req.body));
     await canRead(actor, b.projectId);
     return gather(plane.as(actor.planeToken), actor, b);
+  });
+
+  // ── intake ───────────────────────────────────────────────────────────────
+  //
+  // Both run on the gateway's own Plane account, past the door check. Reading
+  // because a submission is in a state Plane hides from the ordinary listing
+  // whoever asks; deciding because Plane applies an intake status change only
+  // for a project admin. See intake.ts.
+  app.get('/v1/intake', async (req) => {
+    const actor = await actorOf(req);
+    const q = IntakeQuery.parse(req.query);
+    await canRead(actor, q.projectId);
+    return intakeQueue(plane, q.projectId);
+  });
+
+  app.post('/v1/triage', async (req) => {
+    const actor = await actorOf(req);
+    const b = withoutForgedGrants(req.headers, TriageBody.parse(req.body));
+    await canRead(actor, b.projectId);
+    return triage(plane, actor, b);
   });
 
   // ── next (read-only) ─────────────────────────────────────────────────────
@@ -1167,6 +1254,9 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     // agent could read any item's claim history and citations by id alone. The
     // parameter was already there; only the check was missing.
     await canRead(actor, q.projectId);
+    // And the item has to be IN that project. The check above was satisfied by
+    // naming a project of one's own next to somebody else's item id.
+    await plane.getWorkItem(q.projectId, q.workItemId);
     const [leaseRecord, evidence] = await Promise.all([
       lease.record(pool, q.workItemId),
       citationsFor(pool, q.workItemId),
@@ -1488,7 +1578,17 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     // Before the lease ends, so `refuse` can still reject without leaving the
     // agent holding nothing. Failures inside are already `unchecked`, never
     // thrown — a lease must not fail to end because GitHub was slow.
-    const checks = deps.evidencePolicy === 'off' ? [] : await checkEvidence(deps.github, evidence);
+    //
+    // Only for the holder. This ran before the lease was looked at, so anyone
+    // with a token could loop `complete` on an item they did not hold and spend
+    // the gateway's GitHub budget — after which every honest completion degrades
+    // to `unchecked`. A caller who does not hold the item is about to be refused
+    // by `lease.complete` below, with the reason; nothing is lost by not asking
+    // GitHub on their behalf first.
+    const holds =
+      (await lease.liveHolders(pool, [b.workItemId])).get(b.workItemId)?.holder === actor.holder;
+    const checks =
+      deps.evidencePolicy === 'off' || !holds ? [] : await checkEvidence(deps.github, evidence);
     const fabricated = absent(checks);
     // The label and the refusal turn on "nothing was found", not "something was
     // not found" — see unproven() for why the detection cannot be sharpened and
@@ -1499,7 +1599,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     // Refuse *before* ending the lease, or the agent is left holding nothing
     // while the item stays open — the one outcome worse than an unverified
     // completion. Off by default; see evidence.ts for why warn is the default.
-    if (warning && deps.evidencePolicy === 'refuse') {
+    if (holds && warning && deps.evidencePolicy === 'refuse') {
       throw new GatewayError('INVALID', warning, { workItemId: b.workItemId });
     }
     if (backedByNothing && deps.evidencePolicy === 'refuse') {
@@ -1546,12 +1646,19 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       req.log.warn({ err, workItemId: b.workItemId }, 'recording citations failed');
     });
 
+    // Decided from what was asked and what GitHub just said. See ending.ts for
+    // why this is not the caller's boolean any more.
+    const landing = chooseEnding({ ending: b.ending, close: b.close }, checks, {
+      allowAgentClose: deps.allowAgentClose,
+      autoReview: deps.autoReview !== false,
+    });
+
     void mirrorComplete(plane.as(actor.planeToken), pool, {
       projectId: l.projectId,
       workItemId: l.workItemId,
       actor,
       outcome: b.outcome,
-      close: b.close && deps.allowAgentClose,
+      ending: landing.ending,
       // Two different failures, two different labels. `unverified` is an agent
       // being terse; `evidence-missing` is an agent being wrong, and it is now
       // evidence of absence rather than absence of evidence — GitHub was asked.
@@ -1580,7 +1687,11 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
 
     return {
       lease: l,
-      closed: b.close && deps.allowAgentClose,
+      closed: landing.ending === 'done',
+      // Echoed, with the reason when the gateway chose: an agent that asked for
+      // nothing in particular should be able to see where its item went.
+      ending: landing.ending,
+      ...(landing.because ? { endingBecause: landing.because } : {}),
       evidence: checks.length ? checks : evidence,
       verified: checks.some((c) => c.status === 'landed'),
       // Only when the outcome named something. Reported rather than silent
@@ -1605,6 +1716,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   app.post('/v1/link', async (req) => {
     const actor = await actorOf(req);
     const b = LinkBody.parse(req.body);
+    await canWrite(actor, b.projectId);
     const as = plane.as(actor.planeToken);
 
     const before = await as.relations(b.projectId, b.workItemId).catch(() => null);
@@ -1657,7 +1769,19 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   app.post('/v1/constrain', async (req) => {
     const actor = await actorOf(req);
     const b = ConstrainBody.parse(req.body);
+    await canWrite(actor, b.projectId);
     return constrain(plane.as(actor.planeToken), pool, actor, b);
+  });
+
+  // ── notes ────────────────────────────────────────────────────────────────
+  //
+  // The agents' block at the foot of a description: the one description edit a
+  // project kept by hand allows. See notes.ts.
+  app.post('/v1/notes', async (req) => {
+    const actor = await actorOf(req);
+    const b = NotesBody.parse(req.body);
+    await canWrite(actor, b.projectId);
+    return writeNotes(plane.as(actor.planeToken), pool, actor, b);
   });
 
   // ── unlink ───────────────────────────────────────────────────────────────
@@ -1674,6 +1798,14 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   app.post('/v1/unlink', async (req) => {
     const actor = await actorOf(req);
     const b = UnlinkBody.parse(req.body);
+    // A retraction is a row in the gateway's own table, keyed on whatever ids
+    // the caller sent — so without these two checks anyone holding a token and
+    // two uuids could switch off a `blocked_by` in a project they cannot see,
+    // and the comment that is supposed to make it visible, sent with their own
+    // token, was refused by Plane and swallowed. The item has to be in the
+    // project named, and the project has to be one the caller can read.
+    await canWrite(actor, b.projectId);
+    await plane.getWorkItem(b.projectId, b.workItemId);
     const as = plane.as(actor.planeToken);
 
     const rel = await as.relations(b.projectId, b.workItemId).catch(() => null);
@@ -1726,7 +1858,11 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
               : `The gateway no longer shows it to agents claiming this item. `) +
             `Delete it in Plane's UI to make the two agree.</p>`,
         )
-        .catch(() => {});
+        .catch((err: unknown) => {
+          // The retraction stands either way; what is lost is the only trace of
+          // it on the board, which is worth a line somewhere.
+          req.log.warn({ err, workItemId: b.workItemId }, 'retraction comment could not be written');
+        });
     }
 
     return { ok: true, results };

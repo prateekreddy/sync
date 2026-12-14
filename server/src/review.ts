@@ -2,7 +2,7 @@ import { rootlessOpenOf } from './board.js';
 import { resolveLabels } from './labels.js';
 import { log } from './log.js';
 import type { PlaneClient, State, WorkItem } from './plane.js';
-import { rollUpProject } from './rollup.js';
+import { rollUpProject, type HeldCheck } from './rollup.js';
 import { escapeHtml } from './html.js';
 import { readableId } from './view.js';
 
@@ -354,6 +354,7 @@ export async function reviewProject(
   plane: PlaneClient,
   projectId: string,
   t: ReviewThresholds = DEFAULT_THRESHOLDS,
+  held?: HeldCheck,
 ): Promise<ReviewOutcome> {
   const [items, states] = await Promise.all([
     plane.listWorkItems(projectId),
@@ -365,7 +366,7 @@ export async function reviewProject(
   // status nobody has updated is wrong on every board, not only on unreadable
   // ones. Never fails the review — a repair that cannot be made is worth less
   // than the assessment.
-  const repaired = await rollUpProject(plane, projectId, items, states).catch((err: unknown) => {
+  const repaired = await rollUpProject(plane, projectId, items, states, held).catch((err: unknown) => {
     log.warn({ err, projectId }, 'container state repair pass failed');
     return { changed: 0, failed: 0 };
   });
@@ -416,14 +417,20 @@ export async function reviewProject(
 export async function reviewAll(
   plane: PlaneClient,
   t: ReviewThresholds = DEFAULT_THRESHOLDS,
+  held?: HeldCheck,
+  /** Projects kept by hand (modes.ts). The review writes to the board, so it skips them whole. */
+  restricted: ReadonlySet<string> = new Set(),
 ): Promise<ReviewOutcome[]> {
-  const projects = await plane.listProjects();
+  const projects = (await plane.listProjects()).filter((p) => !restricted.has(p.id.toLowerCase()));
   const out: ReviewOutcome[] = [];
   for (const p of projects) {
     try {
-      out.push(await reviewProject(plane, p.id, t));
-    } catch {
-      // One unreadable project must not stop the rest being reviewed.
+      out.push(await reviewProject(plane, p.id, t, held));
+    } catch (err) {
+      // One unreadable project must not stop the rest being reviewed — and must
+      // not vanish from the log either, or a review that never runs for a
+      // project looks the same as one that found nothing.
+      log.warn({ err, projectId: p.id }, 'structural review failed for a project');
     }
   }
   return out;

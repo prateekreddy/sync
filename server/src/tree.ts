@@ -124,7 +124,7 @@ export async function tree(
 
   // `all` rather than the matched set: a tree needs every item to resolve parent
   // links, even the ones a `ready` filter would exclude from its own nodes.
-  const { all: items, ctx, groupOf, reasons } = await resolve(plane, pool, {
+  const { all: items, ctx, groupOf, reasons, inReview } = await resolve(plane, pool, {
     projectId: opts.projectId,
     viewer: opts.viewer,
     ...(opts.fields ? { fields: opts.fields } : {}),
@@ -154,10 +154,15 @@ export async function tree(
    * Dropping it would hide its children — a parent is unclaimable *because* the
    * work is in the children, so pruning it prunes the answer.
    */
-  const hasOpenDescendant = (item: WorkItem): boolean =>
-    (childrenOf.get(item.id) ?? []).some(
-      (k) => reasons(k).length === 0 || hasOpenDescendant(k),
-    );
+  // `seen` for the reason `build` has one: Plane lets `update_issue` set any
+  // parent, so a cycle is one typo away, and this walk was the only one of the
+  // three without a guard — `tree(ready: true)` on A↔B recursed until the stack
+  // ran out and answered 500.
+  const hasOpenDescendant = (item: WorkItem, seen: Set<string> = new Set([item.id])): boolean =>
+    (childrenOf.get(item.id) ?? []).some((k) => {
+      if (seen.has(k.id)) return false;
+      return reasons(k).length === 0 || hasOpenDescendant(k, new Set([...seen, k.id]));
+    });
 
   /**
    * The four buckets for an item and everything beneath it.
@@ -172,8 +177,8 @@ export async function tree(
   const progressOf = (item: WorkItem, seen: Set<string>): Progress => {
     const memo = subtree.get(item.id);
     if (memo) return memo;
-    const p: Progress = { total: 1, done: 0, held: 0, ready: 0, blocked: 0 };
-    p[bucketOf(item, groupOf, (id) => ctx.leases.has(id), reasons)]++;
+    const p: Progress = { total: 1, done: 0, held: 0, ready: 0, blocked: 0, inReview: 0 };
+    p[bucketOf(item, groupOf, (id) => ctx.leases.has(id), reasons, inReview)]++;
     for (const k of childrenOf.get(item.id) ?? []) {
       if (seen.has(k.id)) continue;
       const sub = progressOf(k, new Set([...seen, k.id]));
@@ -182,6 +187,7 @@ export async function tree(
       p.held += sub.held;
       p.ready += sub.ready;
       p.blocked += sub.blocked;
+      p.inReview += sub.inReview;
     }
     subtree.set(item.id, p);
     return p;

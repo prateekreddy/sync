@@ -52,12 +52,27 @@ docker compose up -d
 
 This binds the whole stack to **loopback only** — Plane on `127.0.0.1:8090`, the
 gateway on `127.0.0.1:8787` — and leaves TLS to the proxy in front. It also writes
-`deploy/Caddyfile.sync`, two blocks to import from your existing Caddyfile:
+`deploy/Caddyfile.sync`, which holds **two variants** and makes one of them live.
+
+The live blocks are for a Caddy that runs **in a container**, which is the common
+case. They address the services by name over the Docker network:
+
+```caddy
+plane.example.dev  { reverse_proxy proxy:80 }
+mcp.example.dev    { reverse_proxy gateway:8787 { flush_interval -1 } }
+```
+
+The other variant is in the file commented out, for a Caddy that runs **on the
+host** (`systemctl status caddy`). Use it instead of the live blocks, not as well:
 
 ```caddy
 plane.example.dev  { reverse_proxy 127.0.0.1:8090 }
 mcp.example.dev    { reverse_proxy 127.0.0.1:8787 { flush_interval -1 } }
 ```
+
+So importing the file unedited is right only for a containerised Caddy that has
+been joined to this stack's network — see below. On a host Caddy the live blocks
+name hosts it cannot resolve.
 
 Three things this mode gets right that setting the ports by hand does not:
 
@@ -79,7 +94,7 @@ containers instead would break on the next version bump. It binds nothing public
 this mode.
 
 **Is your proxy itself a container?** Check with `docker ps --filter publish=443`. If
-it is, the block above cannot work: `127.0.0.1` inside a container is *that
+it is, the `127.0.0.1` variant cannot work: `127.0.0.1` inside a container is *that
 container's* loopback, and nothing is listening on it. The symptom is a 502 with a
 perfectly valid certificate, which points at nothing. Join the proxy to this stack's
 network and address the services by name:
@@ -119,9 +134,11 @@ Two overrides exist for what it cannot infer, neither normally needed:
 | `PROVISION_BASE_URL` | Plane is reachable somewhere Docker cannot report |
 | `PROVISION_GATEWAY_URL` | same, for the gateway's `/healthz` poll |
 
-Nothing in the stack can know your proxy's public hostname, so the summary prints
-`<gateway-url>` for you to substitute. Set `SYNC_GATEWAY_URL` in `.env` to have it
-printed for real.
+Nothing in the stack can work out your proxy's public hostname, so the summary
+prints what `.env` says: `GATEWAY_PUBLIC_URL`, which `gen-env.sh --behind-proxy`
+writes and the gateway itself advertises, or `SYNC_GATEWAY_URL` if you set it —
+that one affects the summary only. With neither it prints `<gateway-url>` for you
+to substitute.
 
 ## Attach to a Plane you already run
 
@@ -194,7 +211,11 @@ gateway tokens. Without it, none — see **Adding an agent** in
 [`docs/onboarding.md`](../docs/onboarding.md) for the self-service path.
 
 It is idempotent — re-run it to pick up new projects, add agents, or repair a
-half-finished setup.
+half-finished setup. That includes `--agents`: an agent that already has an active
+gateway token keeps it and is reported as kept, so `--agents a,b,c` on a stack that
+has `a` and `b` issues one token, for `c`. A gateway token is shown once and cannot
+be shown again, so to replace them pass `--rotate` — it re-issues every agent
+listed, and whatever was using the old tokens stops working.
 
 If a Plane upgrade breaks it, do the same four things in the UI (sign up, workspace,
 project, API token) and put the token in `deploy/.env`.
@@ -257,7 +278,9 @@ re-issue each agent's. Not fatal: the gateway falls back to the service account,
 you get degraded attribution rather than an outage.
 
 **Backup.** One PGDATA backup covers Plane and the gateway at a consistent restore
-point; they share an instance but are separate databases.
+point; they share an instance but are separate databases. It does not cover
+`deploy/.env`, and a restore without that file loses every agent's Plane token —
+see **Backup and upgrade** below.
 
 **The network outlives the stack.** `docker compose down` leaves it. Remove it with
 `docker network rm sync_plane`.
@@ -266,6 +289,71 @@ point; they share an instance but are separate databases.
 across processes by a Postgres advisory lock, so a completion cannot land before
 the claim that preceded it, and `MINT_RATE_LIMIT` is counted in Postgres so it
 means the same thing at one replica and at three.
+
+## Backup and upgrade
+
+**Back up `deploy/.env` separately from the database.** It holds
+`GATEWAY_TOKEN_KEY`, which encrypts every stored per-agent Plane token. The key is
+kept out of the database on purpose — the gateway and Plane share a Postgres
+instance and therefore a backup, so a key beside its own ciphertext would protect
+nothing — and the consequence is that a database backup alone is not a backup of
+the gateway. Restore PGDATA without the matching `.env` and every stored Plane
+token is unrecoverable: `gen-env.sh` will write a new key, and nothing can decrypt
+what the old one encrypted. Each agent then has to be re-issued. The same file
+holds `SECRET_KEY` (Plane's sessions) and the database passwords.
+
+Keep it somewhere the database backup is not, and take a new copy whenever
+`provision.sh` or you change it.
+
+**Upgrading the gateway.** Pull the new checkout and re-run provisioning:
+
+```bash
+cd deploy
+git pull
+./provision.sh
+```
+
+Use `provision.sh` rather than `docker compose up -d --build gateway`. It stamps the
+image with the commit it was built from (`GIT_SHA`), which is what `/healthz` reports
+and what the script then compares against the container that answers; built by hand
+the gateway reports `sha: null` and nobody can tell which code is running. The
+gateway's migrations are re-applied on every deploy, before it starts. Agent tokens
+are untouched — see `--rotate` above.
+
+Attached to a Plane you run yourself, `provision.sh` does not apply, so pass the
+stamp by hand:
+
+```bash
+GIT_SHA=$(git -C .. rev-parse HEAD) BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+  docker compose up -d --build gateway
+```
+
+**Upgrading Plane.** The release is pinned by `APP_RELEASE` **in `deploy/.env`**,
+which `gen-env.sh` wrote when the stack was installed. The default in
+`docker-compose.yml` only applies when `.env` does not set it, so pulling a newer
+checkout does not move an existing install:
+
+```bash
+cd deploy
+sed -i.bak 's/^APP_RELEASE=.*/APP_RELEASE=v1.5.1/' .env
+docker compose pull && docker compose up -d
+```
+
+`v1.5.1` is the current pin: security fixes over `v1.5.0`, no database migrations.
+For a release that does migrate, the `migrator` service runs them on `up`; take the
+PGDATA backup first, and diff `docker-compose.yml` against upstream's for that tag,
+as its header says.
+
+**An `.env` from before `TRUSTED_PROXIES` was generated** has no such line, and
+Plane's proxy then falls back to trusting `X-Forwarded-For` from everyone, which
+lets a client name its own address and sidestep the per-IP sign-in throttle. Add
+the line a fresh `gen-env.sh` would write for your mode and `docker compose up -d
+proxy`:
+
+```bash
+TRUSTED_PROXIES=127.0.0.1/32        # Plane's proxy is the edge: trust nobody
+TRUSTED_PROXIES="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7"   # --behind-proxy
+```
 
 ## Checking completions against GitHub
 
@@ -329,7 +417,7 @@ the citation that resolves to nothing, which is visible immediately.
 | Sign-in opens the wrong host, or hangs | Set `GATEWAY_PUBLIC_URL` in `deploy/.env` and restart the gateway |
 | One client exhausts the mint limit for everybody | `TRUST_PROXY` is unset behind a proxy, so every request arrives from the proxy and shares one bucket. Set it to the number of proxies in front — `1` for a single one. `gen-env.sh --behind-proxy` writes it |
 | Gateway boots with `TRUST_PROXY=true would trust any X-Forwarded-For` | Deliberate. `true` lets a client name its own address and bypass the limit entirely; give a hop count or a subnet instead |
-| **Migrator loops on `password authentication failed for user "plane"`** | The `pgdata` volume predates the current `.env`: Postgres sets `POSTGRES_PASSWORD` only when it first initialises. Realign the database over its unix socket, which trusts local connections even when the TCP password is wrong — see below |
+| **Migrator loops on `password authentication failed for user "plane"`**, or `gateway-migrate` fails on the same for `agent_gw` | The `pgdata` volume predates the current `.env`: Postgres sets `POSTGRES_PASSWORD` only when it first initialises. Realign the database over its unix socket, which trusts local connections even when the TCP password is wrong — see below |
 | Agent has no tools, but the client says **connected** | The gateway is up and authenticating, and cannot reach Plane to build the catalogue. Check `docker compose logs gateway` |
 | Plane shows "In Progress" for finished work | Mirror write failed. `docker compose logs gateway \| grep 'plane mirror failed'` |
 | Gateway crash-loops on `PLANE_API_KEY is not set` | `.env` was read before provisioning filled it in. Re-run `docker compose up -d gateway` |
@@ -343,10 +431,18 @@ Realigning a Postgres whose volume kept an older password, without losing data:
 ```bash
 cd deploy
 PW=$(grep '^POSTGRES_PASSWORD=' .env | cut -d= -f2-)
+GW=$(grep '^GATEWAY_DB_PASSWORD=' .env | cut -d= -f2-)
 docker compose exec -T plane-db psql -U plane -d postgres -h /var/run/postgresql \
-  -v pw="$PW" <<<"ALTER USER plane WITH PASSWORD :'pw';"
+  -v pw="$PW" -v gw="$GW" <<<"ALTER USER plane WITH PASSWORD :'pw'; ALTER ROLE agent_gw WITH PASSWORD :'gw';"
 docker compose up -d
 ```
+
+Both roles, because a regenerated `.env` has a new `GATEWAY_DB_PASSWORD` too. The
+gateway's role is created once and never altered afterwards, so realigning only
+`plane` brings Plane up and then fails `gateway-migrate` with the same
+`password authentication failed`, for `agent_gw`. On a volume that never had a
+gateway the second statement reports that the role does not exist, which is
+harmless.
 
 `-h /var/run/postgresql` is required: `PGHOST` is set inside the container, so psql
 would otherwise dial TCP and hit the very authentication it is repairing. The

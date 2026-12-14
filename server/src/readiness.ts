@@ -61,6 +61,13 @@ export function screen(
   stateGroup: string | undefined,
   labelNames: Map<string, string>,
   openChildren = 0,
+  /**
+   * The item sits in the project's review state. Its group is `started`, so it
+   * was always withheld; this only makes the reason say what is actually true
+   * of it, because "state group is started" sends a reader looking for whoever
+   * is working an item nobody is working.
+   */
+  inReview = false,
 ): string[] {
   const reasons: string[] = [];
 
@@ -75,7 +82,12 @@ export function screen(
       `has ${openChildren} unfinished sub-item${openChildren === 1 ? '' : 's'} — claim those instead`,
     );
   }
-  if (stateGroup !== 'backlog' && stateGroup !== 'unstarted') {
+  if (inReview) {
+    reasons.push(
+      'finished and waiting for review — not in the pool. If the review asked for changes, ' +
+        'claim it by id to pick it back up',
+    );
+  } else if (stateGroup !== 'backlog' && stateGroup !== 'unstarted') {
     reasons.push(`state group is "${stateGroup}", not backlog/unstarted`);
   }
 
@@ -258,6 +270,33 @@ export async function verifyClaimable(
     gatewayWrites(opts.pool, [workItemId]),
     approvedTakeovers(opts.pool, [workItemId]),
   ]);
+  // The item's own defects, which this function never looked at. It checked
+  // children, assignees and blockers and nothing else, so naming an id walked
+  // past everything `screen` exists for: a draft, an item with no description,
+  // one a person had labelled needs-human — including the label revoke.ts puts
+  // on work somebody has just taken BACK, which the same agent could therefore
+  // re-claim by id seconds later. `why` said "not claimable" and `claim` handed
+  // it over.
+  //
+  // State is deliberately looser here than on the browse path, and only here.
+  // Naming an id is how work that is not in the pool gets picked back up: an
+  // item in review whose reviewer asked for changes, or one stranded In Progress
+  // by a lease nobody is extending. Both are `started`, neither is offered by
+  // `next`, and refusing them by id would leave no way back without a person
+  // dragging a card. Finished work is refused — reopening is a person's call.
+  const state = states.find((s) => s.id === item.state);
+  if (!state) {
+    reasons.push('is in a state this gateway cannot read — still in intake, or the state was removed');
+  } else if (state.group === 'completed' || state.group === 'cancelled') {
+    reasons.push(`is already closed ("${state.name}") — reopen it in Plane if there is more to do`);
+  }
+  const labelNames = await plane.labelNames(projectId);
+  reasons.push(
+    // `unstarted` stands in for whatever the state is: the state was judged
+    // above, by this path's own rule, and everything else is `screen`'s.
+    ...screen(item, 'unstarted', labelNames, 0, false),
+  );
+
   if (!approved.has(workItemId)) {
     const foreign = foreignAssignees(item, opts.viewer, wrote);
     if (foreign === null) reasons.push(UNKNOWN_ASSIGNEE_REASON);

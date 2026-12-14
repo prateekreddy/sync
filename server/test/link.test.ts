@@ -43,6 +43,8 @@ function recordingPlane(existing: Partial<Relations>): { plane: PlaneClient; sen
   const plane = Object.assign(new PlaneClient('http://plane.invalid', 'k', 'ws'), {
     as: () => plane,
     relations: async () => relationsWith(existing),
+    // unlink confirms the item is in the project it was named with.
+    getWorkItem: async (_p: string, id: string) => ({ id }),
     relate: async (_p: string, _i: string, relation: string, targets: string[]) => {
       sent.related.push({ relation, targets });
       return {};

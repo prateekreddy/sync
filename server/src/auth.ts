@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { decrypt, encrypt } from './crypto.js';
 import type { Pool } from './db.js';
 import { GatewayError } from './errors.js';
+import { log } from './log.js';
 
 export interface Actor {
   name: string;                 // 'sync-worker-3'
@@ -235,9 +236,15 @@ export async function authenticate(pool: Pool, bearer: string | undefined): Prom
   if (row.plane_token_enc) {
     try {
       planeToken = decrypt(row.plane_token_enc);
-    } catch {
+    } catch (err) {
       // A bad or rotated key must not take the whole agent offline: fall back to
       // the service account so work continues, attributed less precisely.
+      //
+      // Said, at error. This was silent, and it is the one symptom of a wrong
+      // GATEWAY_TOKEN_KEY: every agent quietly loses its own identity, reads
+      // start being refused and writes start landing as the gateway's account,
+      // with nothing anywhere naming the cause.
+      log.error({ err, agent: row.name }, 'stored Plane token could not be decrypted — is GATEWAY_TOKEN_KEY the key it was encrypted with?');
       planeToken = null;
     }
   }

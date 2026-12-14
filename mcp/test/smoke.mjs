@@ -34,12 +34,24 @@ console.log(`\ntools exposed: ${names.length}`);
 // The client ships no tool definitions of its own — everything here arrived from
 // the gateway over HTTP. That is the property under test: the agent-facing surface
 // is deployable from the server, so a new tool needs no agent-box change.
-const COORDINATION = ['capture', 'next', 'claim', 'heartbeat', 'release', 'complete', 'link', 'held'];
+const COORDINATION = ['capture', 'next', 'claim', 'release', 'complete', 'link', 'held'];
 check('the coordination tools are served', COORDINATION.every((n) => names.includes(n)));
+
+// Withheld on purpose, and this used to REQUIRE it. Liveness belongs to the
+// plugin's monitor; a client on this bridge extends its lease over
+// POST /v1/heartbeat. A tool by this name reappearing would be a regression.
+check('no heartbeat tool is offered', !names.includes('heartbeat'));
+
+// Plane's tools arrive grouped by the thing they act on -- one `plane_*` tool
+// taking an `action` -- not one per REST endpoint. The raw names (`create_cycle`,
+// `update_issue`, …) stay callable but are no longer listed, so asking for them
+// here failed against every current gateway. Absent entirely when the gateway
+// runs with PLANE_MCP=off.
+const PLANE = names.filter((n) => n.startsWith('plane_'));
 check(
-  "Plane's own surface is served alongside them",
-  ['create_cycle', 'update_issue', 'list_states', 'create_worklog'].every((n) => names.includes(n)),
-  `${names.length - COORDINATION.length} proxied`,
+  "Plane's own surface is served alongside them, grouped",
+  ['plane_cycles', 'plane_issues', 'plane_states', 'plane_worklogs'].every((n) => names.includes(n)),
+  `${PLANE.length} groups`,
 );
 
 // Names must be unique. A Plane tool that ever took one of our names would shadow
@@ -91,7 +103,9 @@ const done = await callJson('complete', {
   epoch: claim.data.lease.epoch,
   outcome: 'Verified the MCP path end to end.',
 });
-check('complete succeeds for the holder', !done.isError && done.data?.closed === true);
+// `closed` is false when the gateway lands the item In Review instead of done,
+// which is a successful completion too -- so only its presence is checked.
+check('complete succeeds for the holder', !done.isError && typeof done.data?.closed === 'boolean');
 
 await client.close();
 console.log(`\n${ok ? 'ALL PASS' : 'FAILURES PRESENT'}`);

@@ -2,6 +2,7 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { board } from '../src/board.js';
 import { PlaneClient } from '../src/plane.js';
+import { GatewayError } from '../src/errors.js';
 import type { Relations, State, WorkItem } from '../src/plane.js';
 import { createPool } from '../src/db.js';
 import * as lease from '../src/lease.js';
@@ -70,14 +71,16 @@ const BOARD = [
 const MODULES = [{ id: 'mod-a', name: 'Feature A' }];
 const MEMBERS = ['ready-1', 'ready-2', 'finished', 'no-spec', 'leased'];
 
-const fakePlane = (opts: { modulesFail?: boolean } = {}): PlaneClient =>
+const fakePlane = (opts: { modulesFail?: boolean; modulesDown?: boolean } = {}): PlaneClient =>
   Object.assign(new PlaneClient('http://plane.invalid', 'k', 'ws'), {
     listWorkItems: async () => BOARD,
     states: async () => STATES,
     labels: async () => [],
     relations: async () => ({}) as Relations,
     modules: async () => {
-      if (opts.modulesFail) throw new Error('modules not enabled');
+      // What PlaneClient raises for a 4xx: the project has modules switched off.
+      if (opts.modulesFail) throw new GatewayError('INVALID', 'Plane 400: modules not enabled');
+      if (opts.modulesDown) throw new GatewayError('UPSTREAM', 'Plane rate limited (429)');
       return MODULES;
     },
     moduleIssueIds: async () => new Set(MEMBERS.map(id)),
@@ -172,6 +175,14 @@ describe('board', () => {
     const got = await board(fakePlane({ modulesFail: true }), pool, { projectId: PROJECT });
     expect(got.modules).toEqual([]);
     expect(got.project.total).toBe(BOARD.length);
+  });
+
+  it('does not mistake Plane being unavailable for a project with no modules', async () => {
+    // The blanket catch that used to sit here reported every item as unfiled
+    // whenever the modules call was rate limited.
+    await expect(
+      board(fakePlane({ modulesDown: true }), pool, { projectId: PROJECT }),
+    ).rejects.toThrow(/rate limited/);
   });
 
   it('applies the token capabilities to what counts as ready', async () => {

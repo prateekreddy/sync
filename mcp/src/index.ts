@@ -4,7 +4,7 @@
  *
  * It defines no tools. It fetches the catalogue from the gateway and forwards
  * every call there, which means the agent-facing surface — our coordination
- * tools and Plane's own ~46 — is deployed from the server. A new tool, a
+ * tools and Plane's own, grouped — is deployed from the server. A new tool, a
  * reworded description, a Plane upgrade: none of it requires touching a single
  * agent box.
  *
@@ -20,6 +20,13 @@
  *     -e SYNC_AGENT_TOKEN=sync_agent_... \
  *     -e SYNC_PROJECT_ID=<uuid> \
  *     -- node /path/to/mcp/dist/index.js
+ *
+ * What this does NOT do: keep a lease alive. With the Claude Code plugin that is
+ * the monitor's job, and this bridge is what a client uses when it has no plugin.
+ * There is no `heartbeat` tool either — it was taken off the surface when the
+ * monitor arrived. So a lease taken through here runs on its timer unless the
+ * client extends it over `POST /v1/heartbeat` ({ workItemId, epoch }), and the
+ * instructions below say so rather than naming a tool the model cannot find.
  */
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -131,7 +138,10 @@ const server = new Server(
     instructions:
       'Work tracker. Write down anything worth doing the moment you notice it (capture), then ' +
       'take work with claim — never by assigning yourself in Plane, which reserves nothing. ' +
-      'Hold a lease while you work, heartbeat it on long tasks, and end with complete or release.',
+      'End with complete or release. A claim made through this bridge is a lease on a timer, and ' +
+      'nothing here extends it: there is no heartbeat tool, and unless your client extends the ' +
+      'lease over POST /v1/heartbeat it lapses and the item goes back to the pool. On a long task, ' +
+      'call held before you finish to check the item is still yours.',
   },
 );
 

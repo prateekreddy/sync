@@ -90,7 +90,9 @@ export async function reconcileLeases(
   pool: Pool,
 ): Promise<Revocation[]> {
   const { rows } = await pool.query<HeldRow>(
-    `select l.work_item_id, l.project_id, l.holder, l.epoch, t.plane_user_id
+    `select l.work_item_id, l.project_id, l.holder, l.epoch,
+            -- Who we actually assigned it to; the approver, on a takeover.
+            coalesce(l.assigned_to, t.plane_user_id) as plane_user_id
        from lease l
        -- holder is 'agent:<name>'; agent_token.name is the bare name. Joining
        -- them directly matches nothing at all, and nothing at all is silent here:

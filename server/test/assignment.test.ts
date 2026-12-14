@@ -583,7 +583,7 @@ describe('finishing work', () => {
       workItemId: MINE,
       actor: { holder: 'agent:t', principal: 'human:me@example.com', planeUserId: ME } as Actor,
       outcome: 'done',
-      close: true,
+      ending: 'done',
     });
     const write = updates.find((u) => u.id === MINE)!;
     // Not written at all, rather than written back: re-sending it would race the
@@ -602,7 +602,7 @@ describe('finishing work', () => {
       workItemId: MINE,
       actor: { holder: 'agent:t', principal: 'human:me@example.com', planeUserId: ME } as Actor,
       outcome: 'done',
-      close: false,
+      ending: 'open',
     });
     expect(updates.find((u) => u.id === MINE)?.body['assignees']).toEqual([]);
   });
@@ -620,7 +620,7 @@ describe('finishing work', () => {
       workItemId: MINE,
       actor: { holder: 'agent:t', principal: 'human:me@example.com', planeUserId: ME } as Actor,
       outcome: 'done',
-      close: true,
+      ending: 'done',
     });
     expect(updates.find((u) => u.id === MINE)?.body['assignees']).toEqual([]);
   });

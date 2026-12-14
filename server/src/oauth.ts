@@ -196,7 +196,7 @@ export function assertSafeRedirect(uri: string): void {
   } catch {
     throw new GatewayError('INVALID', `redirect_uri is not a URL: ${uri}`);
   }
-  const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1';
+  const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1' || u.hostname === '[::1]';
   if (u.protocol === 'https:') return;
   if (u.protocol === 'http:' && loopback) return;
   throw new GatewayError('INVALID', `redirect_uri must be https or loopback: ${uri}`);
@@ -302,7 +302,33 @@ export function consentPage(args: {
   planeUrl?: string;
   /** From `defaultAgentLabel`. Editable, but correct without being touched. */
   agentDefault?: string;
+  /**
+   * Who is asking, and where the token will be sent.
+   *
+   * Registration is open and any https redirect is accepted, so this page is
+   * reachable through a link somebody else built. Without these it looked the
+   * same whoever had built it: a stranger could send a colleague the gateway's
+   * own address and collect a token acting as whoever pasted theirs.
+   */
+  client?: { name?: string | null | undefined; redirectUri: string };
 }): string {
+  let sendsTo = '';
+  if (args.client) {
+    let host = args.client.redirectUri;
+    try {
+      host = new URL(args.client.redirectUri).host;
+    } catch {
+      // Shown as written; it was validated before this page rendered.
+    }
+    const local = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host);
+    sendsTo =
+      `<p class="note"><strong>${esc(args.client.name || 'An unnamed application')}</strong> is asking, ` +
+      `and the token will be sent to <strong>${esc(host)}</strong>` +
+      (local
+        ? ' — this computer.'
+        : '. That is NOT this computer. Continue only if you recognise it.') +
+      `</p>`;
+  }
   const hidden = Object.entries(args.hidden)
     .map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`)
     .join('');
@@ -404,6 +430,7 @@ ${args.error ? `<div class="err">${esc(args.error)}</div>` : ''}
   tok.addEventListener('blur', load);
 })();
 </script>
+${sendsTo}
 <p class="note">Authorizing issues a token to the application that sent you here.
 Only do this if you started this from your own terminal.</p>
 </body></html>`;

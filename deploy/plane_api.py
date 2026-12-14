@@ -13,15 +13,22 @@ than merely awkward: Plane does not list a project you are not in, so the
 identifier looks free and this script tries to create a second one.
 
 Run by provision.sh:
-    python3 plane_api.py <base_url> <token> <slug> <project_name> <identifier> <user_id>...
+    PLANE_API_TOKEN=<token> python3 plane_api.py <base_url> <slug> <project_name> <identifier> <user_id>...
 Prints the project id on stdout.
+
+The token is read from the environment, not the argument list: arguments are
+visible to every user on the host for as long as the process runs.
 """
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
 
-BASE, TOKEN, SLUG, NAME, IDENT, *MEMBER_IDS = sys.argv[1:]
+BASE, SLUG, NAME, IDENT, *MEMBER_IDS = sys.argv[1:]
+TOKEN = os.environ.get("PLANE_API_TOKEN") or sys.exit(
+    "provisioning failed: PLANE_API_TOKEN is not set (it is no longer an argument)"
+)
 ROOT = f"{BASE.rstrip('/')}/api/v1/workspaces/{SLUG}"
 
 
@@ -74,7 +81,13 @@ existing = list_projects()
 # "Modules are not enabled for this project" and module-issues answers 404, which
 # reads like a wrong URL rather than a disabled feature. Set at creation, and
 # repaired on re-runs so projects made before this still get it.
-FEATURES = {"module_view": True}
+#
+# Intake is the same shape of trap from the other side: it is off by default, a
+# project with it off accepts no submissions, and the intake listing answers with
+# an empty list either way -- so "nobody has asked for anything" and "nobody can"
+# look identical. The gateway's `intake` and `triage` tools read that queue, and
+# the README has promised it to non-developers since the first commit.
+FEATURES = {"module_view": True, "intake_view": True}
 
 project = None
 match = [p for p in existing if IDENT and p.get("identifier") == IDENT]

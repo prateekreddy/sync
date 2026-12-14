@@ -107,6 +107,14 @@ if [ "$BEHIND_PROXY" -eq 1 ]; then
   # what makes the mint rate limit per client rather than one bucket shared by
   # the internet; add hops only if you actually run more.
   TRUST_PROXY=1
+  # The same question for Plane's own proxy, which sits behind that front end
+  # too. The front end reaches it from this host -- over the docker network if it
+  # is a container, through the published loopback port if it is not -- and
+  # either way the address it arrives from is a private one. The docker subnet
+  # itself is not known yet (the network is created below, and may be somebody
+  # else's), so this names the private ranges it must fall in. Quoted in .env
+  # because it holds spaces and provision.sh sources that file.
+  TRUSTED_PROXIES='"10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7"'
 else
   BIND=0.0.0.0
   GATEWAY_PORT=8787
@@ -114,6 +122,11 @@ else
   # The gateway is the edge, so the socket peer IS the client and a forwarded
   # header is a client's own claim about itself.
   TRUST_PROXY=
+  # And Plane's proxy is the edge for Plane, so it believes X-Forwarded-For from
+  # nobody. It cannot be left empty -- Compose would fall back to upstream's
+  # default, which trusts everyone -- so it names the one address no client can
+  # arrive from: the proxy container's own loopback.
+  TRUSTED_PROXIES=127.0.0.1/32
   if [ "$PORT" = "80" ]; then
     WEB_URL="http://${DOMAIN}"
     HOST_PORT="${DOMAIN}"
@@ -228,9 +241,17 @@ GATEWAY_PUBLIC_URL=${GATEWAY_URL}
 # the proxy — so unset here, one client can exhaust the limit for everybody and
 # lock the rest out of sign-in. Empty means the gateway is the edge.
 TRUST_PROXY=${TRUST_PROXY}
+# The same for Plane's bundled proxy: which upstream addresses it believes
+# X-Forwarded-For from. Plane throttles sign-in per client address, so trusting
+# everyone -- upstream's default, and what an .env without this line gets --
+# lets a client name its own address and never be throttled. 127.0.0.1/32 means
+# nobody; the private ranges mean "the reverse proxy on this host".
+TRUSTED_PROXIES=${TRUSTED_PROXIES}
 
 # ── Plane ────────────────────────────────────────────────────────────────────
-APP_RELEASE=v1.5.0
+# Pinned here, so an upgrade is a change to THIS line: the fallback in
+# docker-compose.yml only applies to an .env that does not set it.
+APP_RELEASE=v1.5.1
 # Per API token. Plane defaults to 60/minute, which is sized for a human in a
 # browser rather than many agents making several calls per claim.
 API_KEY_RATE_LIMIT=300/minute
@@ -266,7 +287,6 @@ GITHUB_TOKEN=
 # ── filled in by provision.sh ────────────────────────────────────────────────
 PLANE_API_KEY=
 PLANE_WORKSPACE_SLUG=
-PLANE_PROJECT_ID=
 EOF
 
 chmod 600 .env
@@ -308,9 +328,16 @@ with the new .env after starting it — this keeps the data, and works without
 knowing the old password because the image trusts unix-socket connections:
 
   PW=\$(grep '^POSTGRES_PASSWORD=' .env | cut -d= -f2-)
+  GW=\$(grep '^GATEWAY_DB_PASSWORD=' .env | cut -d= -f2-)
   docker compose exec -T plane-db psql -U plane -d postgres -h /var/run/postgresql \\
-    -v pw="\$PW" <<<"ALTER USER plane WITH PASSWORD :'pw';"
+    -v pw="\$PW" -v gw="\$GW" <<<"ALTER USER plane WITH PASSWORD :'pw'; ALTER ROLE agent_gw WITH PASSWORD :'gw';"
   docker compose up -d
+
+Both roles, because both passwords were just regenerated. The gateway's own
+role (agent_gw) is created once and never altered after that, so fixing only
+\`plane\` gets Plane up and then fails gateway-migrate on the same error one
+step later. If that volume never had a gateway, the second statement reports
+that the role does not exist; that is harmless, and the first still applies.
 
 The -h is required: PGHOST is set inside the container, so psql would otherwise
 dial TCP and hit the very authentication it is repairing.

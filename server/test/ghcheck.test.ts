@@ -182,7 +182,10 @@ describe('the whole set', () => {
       value: `abcdef${i}`,
     }));
     const checks = await checkEvidence(cfg({ defaultRepo: 'a/b' }), many);
-    expect(checks).toHaveLength(8);
+    // Every citation is answered for — the ones past the cap as "unchecked",
+    // never dropped, so a completion cannot hide a bad link behind good ones.
+    expect(checks).toHaveLength(30);
+    expect(checks.filter((c) => c.status !== 'unchecked')).toHaveLength(8);
     expect(calls).toBe(8);
   });
 });

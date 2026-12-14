@@ -24,7 +24,10 @@
 #   --plane-token TOK  your Plane personal token (env: PLANE_TOKEN)
 #                      Plane → your avatar → Settings → Personal access tokens
 #   --agent NAME       what to call this agent   (env: SYNC_AGENT_NAME)
-#                      namespaced by you server-side, so "worker-1" is yours alone
+#                      namespaced by you server-side, so "worker-1" is yours alone.
+#                      Defaults to this machine's hostname; asked for, with that
+#                      as the suggestion, when there is a terminal. Minting a
+#                      name you already use REPLACES that agent's token.
 #   --project UUID     Plane project to bind     (env: SYNC_PROJECT_ID)
 #                      the uuid in the project's URL; offered as a list if omitted
 #   --token TOKEN      an existing sync_agent_ token — skips minting
@@ -66,14 +69,43 @@ done
 
 die() { echo "error: $*" >&2; exit 1; }
 
-ask() { # ask <prompt> <current> [silent]
-  local prompt="$1" current="$2" silent="${3:-}" answer
+# A value that was given is used; one that was not is asked for.
+#
+# $4 is a default, and it is a different thing from a current value: a current
+# value is somebody's answer and is never questioned, a default is this script's
+# guess and is offered at the prompt. Passing a guess as the current value is
+# what the agent-name step used to do, so that prompt could never appear.
+ask() { # ask <prompt> <current> [silent] [default]
+  local prompt="$1" current="$2" silent="${3:-}" default="${4:-}" answer
   if [ -n "$current" ]; then printf '%s' "$current"; return; fi
-  [ "$ASSUME_YES" -eq 1 ] && die "$prompt is required (running with --yes)"
-  [ -t 0 ] || die "$prompt is required and there is no terminal to ask on"
+  if [ "$ASSUME_YES" -eq 1 ] || [ ! -t 0 ]; then
+    [ -n "$default" ] && { printf '%s' "$default"; return; }
+    [ "$ASSUME_YES" -eq 1 ] && die "$prompt is required (running with --yes)"
+    die "$prompt is required and there is no terminal to ask on"
+  fi
+  [ -n "$default" ] && prompt="$prompt [$default]"
   if [ -n "$silent" ]; then read -rsp "$prompt: " answer </dev/tty; echo >&2
   else read -rp "$prompt: " answer </dev/tty; fi
-  printf '%s' "$answer"
+  printf '%s' "${answer:-$default}"
+}
+
+# curl, authenticated, with the credential kept off the command line.
+#
+#   curl_as <bearer token> <curl arguments…>
+#
+# A process's arguments are readable by every user on the machine (`ps`,
+# /proc/<pid>/cmdline) for as long as it runs, and these requests run for up to
+# thirty seconds. The Plane personal token is the strongest credential this
+# script touches, and it used to be passed as `-H "Authorization: Bearer …"`.
+#
+# So the header goes to curl on stdin (`-H @-`, curl 7.55+, 2017). printf is a
+# shell builtin, so the token is never an argument of anything. The request body
+# still travels with -d, which is fine: stdin is taken, and no body here holds a
+# secret. An older curl sends no Authorization header at all and the gateway
+# refuses the request, which is a loud failure rather than a leak.
+curl_as() {
+  local bearer="$1"; shift
+  printf 'Authorization: Bearer %s\n' "$bearer" | curl -H @- "$@"
 }
 
 # Reading JSON goes through the same helper as everything else in the plugin.
@@ -121,10 +153,23 @@ case "$URL" in http://*|https://*) ;; *) die "URL must start with http:// or htt
 # Refuse to send a credential over plaintext to anything but the local machine.
 # This now matters more than it did: the Plane personal token below is the
 # stronger of the two credentials, and anyone on the path could copy it.
+#
+# The host is compared whole. These were prefix globs -- `http://localhost*` --
+# which also match http://localhost.evil.example and http://localhost@evil.example,
+# so the check waved through exactly the plaintext remote host it exists to stop.
+insecure() { die "refusing to send a token unencrypted to $URL — use https, or a local address"; }
 case "$URL" in
   https://*) ;;
-  http://localhost*|http://127.0.0.1*|http://host.docker.internal*|http://[::1]*) ;;
-  *) die "refusing to send a token unencrypted to $URL — use https, or a local address" ;;
+  *)
+    authority="${URL#http://}"
+    authority="${authority%%[/?#]*}"
+    case "$authority" in
+      localhost|127.0.0.1|host.docker.internal|'[::1]') ;;
+      localhost:*|127.0.0.1:*|host.docker.internal:*|'[::1]':*)
+        # What follows the host must be a port and nothing else.
+        case "${authority##*:}" in ''|*[!0-9]*) insecure ;; esac ;;
+      *) insecure ;;
+    esac ;;
 esac
 
 # ── reachable? ───────────────────────────────────────────────────────────────
@@ -152,7 +197,12 @@ if [ -z "$TOKEN" ]; then
   PLANE_TOKEN=$(ask "Your Plane personal token (plane_api_…)" "$PLANE_TOKEN" silent)
   [ -n "$PLANE_TOKEN" ] || die "no Plane token, and no --token to use instead"
 
-  typed=$(ask "Name for this agent (e.g. worker-1)" "${AGENT:-worker-1}")
+  # The suggestion is this machine's name, not a constant. It was "worker-1" on
+  # every box, passed in a way that suppressed the prompt -- and minting a name
+  # you already hold replaces its token, so connecting a second box silently
+  # disconnected the first. $HOSTNAME is bash's own; `hostname` may not exist.
+  suggested=$(clean_label "${HOSTNAME%%.*}")
+  typed=$(ask "Name for this agent" "$AGENT" "" "${suggested:-worker-1}")
   AGENT=$(clean_label "$typed")
   [ -n "$AGENT" ] || die "an agent name must contain a letter or a digit"
   # Said only when it happened, and worth saying: the name is what appears in
@@ -163,8 +213,8 @@ if [ -z "$TOKEN" ]; then
   # Offer the projects this person can actually see rather than making them go
   # and dig a uuid out of a URL. Best-effort: a failure here just means typing it.
   if [ -z "$PROJECT" ] && [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
-    listing=$(curl -sS -m 20 -X POST "${URL}/v1/agent-tokens" \
-      -H "Authorization: Bearer ${PLANE_TOKEN}" -H 'Content-Type: application/json' \
+    listing=$(curl_as "$PLANE_TOKEN" -sS -m 20 -X POST "${URL}/v1/agent-tokens" \
+      -H 'Content-Type: application/json' \
       -d "{\"agent\":\"${AGENT}\",\"projectId\":\"00000000-0000-0000-0000-000000000000\"}" 2>/dev/null || true)
     # One line per uuid, read by index rather than as a whole array. The three
     # JSON backends stringify a list three different ways -- `["a","b"]`, `a,b`
@@ -197,8 +247,8 @@ if [ -z "$TOKEN" ]; then
   [ -n "$PROJECT" ] && body="${body},\"projectId\":\"${PROJECT}\""
   body="${body}}"
 
-  minted=$(curl -sS -m 30 -X POST "${URL}/v1/agent-tokens" \
-    -H "Authorization: Bearer ${PLANE_TOKEN}" -H 'Content-Type: application/json' \
+  minted=$(curl_as "$PLANE_TOKEN" -sS -m 30 -X POST "${URL}/v1/agent-tokens" \
+    -H 'Content-Type: application/json' \
     -d "$body" 2>&1) || die "could not reach ${URL}/v1/agent-tokens — $minted"
 
   TOKEN=$(printf '%s' "$minted" | json token)
@@ -212,8 +262,7 @@ fi
 # ── verify the token before registering it ───────────────────────────────────
 # Registering first and discovering the problem later means debugging inside an
 # agent session, where the only symptom is a tool that is not there.
-probe=$(curl -sS -m 20 -X POST "${URL}/mcp" \
-  -H "Authorization: Bearer ${TOKEN}" \
+probe=$(curl_as "$TOKEN" -sS -m 20 -X POST "${URL}/mcp" \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"onboard","version":"1"}}}' \
@@ -225,8 +274,8 @@ case "$probe" in
   *) die "unexpected reply from ${URL}/mcp: $(printf '%s' "$probe" | tr -d '\n' | head -c 200)" ;;
 esac
 
-tools=$(curl -sS -m 20 -X POST "${URL}/mcp" \
-  -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+tools=$(curl_as "$TOKEN" -sS -m 20 -X POST "${URL}/mcp" \
+  -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' 2>/dev/null \
   | json count:result.tools)
@@ -296,17 +345,56 @@ case "$CLIENT" in
   this project in ~/.claude.json.
 EOF
     else
+      # The one place a credential is still an argument. `claude mcp add` takes
+      # a header only as --header (add-json is an argument too), so there is no
+      # stdin or file form to use. It is the agent token -- the weaker credential,
+      # revocable by name -- and the command returns in well under a second.
       claude mcp add --transport http --scope "$SCOPE" "$NAME" "${URL}/mcp" \
         --header "Authorization: Bearer ${TOKEN}" >/dev/null
       echo "registered \"$NAME\" with Claude Code (scope: $SCOPE)"
       claude mcp list 2>/dev/null | grep -E "^${NAME}:" || true
     fi
+
+    # Tell the plugin's session-start check that this machine is connected.
+    #
+    # This path registers a server of its own and never sets SYNC_MCP_URL, which
+    # is the variable that check reads -- so a box connected here was told at
+    # every session start that there was no gateway and to do no tracked work,
+    # while holding a working token. The marker is the one sync-session already
+    # honours; a token the gateway has just accepted is the same proof a
+    # harvested claim is.
+    #
+    # In a subshell because sync-paths.sh sets a umask this script must not
+    # inherit: a project-scoped .mcp.json is committed and read by other people.
+    # Said out loud when it cannot be written, since the cost of that is a false
+    # warning on every session rather than an error anywhere.
+    (
+      SYNC_BIN="$SELF_BIN"
+      . "$SELF_BIN/sync-paths.sh"
+      dir=$(sync_state_dir)
+      mkdir -p "$dir" && : > "$dir/connected"
+    ) 2>/dev/null ||
+      echo "note: could not record the connection under ~/.claude/sync, so new sessions may still warn that sync is not connected" >&2
     ;;
 
   codex)
     # Codex's config is TOML and may already have hand-written entries, so print
     # rather than rewrite it. Losing someone's config to a careless edit is worse
     # than asking them to paste four lines.
+    #
+    # The bridge lives in the repository, at mcp/ beside plugin/, and is not
+    # shipped in the plugin. So it is found relative to this script only when
+    # this script is running from a clone; from an installed plugin there is no
+    # bridge on the machine, and the honest instruction is to go and get one.
+    # This used to look in plugin/mcp, which exists in neither layout.
+    if [ -f "$SELF_BIN/../../mcp/package.json" ]; then
+      BRIDGE_DIR="$(cd "$SELF_BIN/../../mcp" && pwd -P)"
+      BRIDGE_HOW="Build it once with: (cd \"$BRIDGE_DIR\" && npm ci && npm run build)"
+    else
+      BRIDGE_DIR="/path/to/sync/mcp"
+      BRIDGE_HOW="It is not part of the plugin: clone the sync repository, run
+'npm ci && npm run build' in its mcp/ directory, and put that path below."
+    fi
     cat <<EOF
 
 Add this to ~/.codex/config.toml:
@@ -316,12 +404,15 @@ Add this to ~/.codex/config.toml:
   http_headers = { Authorization = "Bearer ${TOKEN}" }
 
 If your Codex build does not accept an HTTP MCP server, use the stdio bridge
-instead (build it once with: cd mcp && npm ci && npm run build):
+instead. ${BRIDGE_HOW}
 
   [mcp_servers.${NAME}]
   command = "node"
-  args = ["$(cd "$(dirname "$0")/../mcp" 2>/dev/null && pwd || echo /path/to)/dist/index.js"]
+  args = ["${BRIDGE_DIR}/dist/index.js"]
   env = { SYNC_GATEWAY_URL = "${URL}", SYNC_AGENT_TOKEN = "${TOKEN}" }
+
+The bridge serves the tools only. Nothing keeps a lease alive for a client
+without the plugin: extend it yourself with POST ${URL}/v1/heartbeat.
 EOF
     ;;
   *) die "unknown client: $CLIENT (expected claude or codex)" ;;

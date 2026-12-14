@@ -1,3 +1,4 @@
+import pg from 'pg';
 import type { Pool } from './db.js';
 
 /**
@@ -59,6 +60,46 @@ const mine = (pool: Pool): Map<string, number> => {
   return m;
 };
 
+/**
+ * The connections locks are held on — never the pool the work itself uses.
+ *
+ * A lock holds its connection for the whole of `fn`, and `fn` is a mirror write:
+ * several Plane requests, and several queries of its own on the SAME pool. With
+ * both on one pool of ten, ten mirror writes in flight on ten items held all ten
+ * connections, each then waited for an eleventh to run its next query, and
+ * nothing could ever release one. Not a slow path — a full stop: `authenticate`
+ * is a pool query too, so every request hung, the monitor's polls with them, and
+ * every lease on the board expired. A rate-limited Plane, where writes take a
+ * minute each, is all it took to get ten overlapping.
+ *
+ * Separate connections make it impossible rather than unlikely: a lock holder
+ * can no longer be waiting on the thing it is holding. Exhausting THIS pool only
+ * queues the next locker behind one that is making progress.
+ *
+ * Its own statement timeout as well. `pg_advisory_lock` is a statement, and
+ * under the work pool's five seconds "waits if necessary" meant "fails a claim
+ * whenever the previous write to this item was slow".
+ */
+const lockPools = new WeakMap<Pool, Pool>();
+const locks = (pool: Pool): Pool => {
+  let p = lockPools.get(pool);
+  if (!p) {
+    p = new pg.Pool({
+      ...(pool.options as pg.PoolConfig),
+      max: Number(process.env.GATEWAY_LOCK_POOL ?? 10),
+      statement_timeout: 60_000,
+      // Unreferenced when idle, so a process — or a test — that ends its work
+      // pool is not kept alive by this one.
+      allowExitOnIdle: true,
+      idleTimeoutMillis: 5_000,
+    });
+    // An idle client erroring must not take the process down.
+    p.on('error', () => {});
+    lockPools.set(pool, p);
+  }
+  return p;
+};
+
 const owns = (pool: Pool, id: string) => mine(pool).has(id);
 const enter = (pool: Pool, id: string) => {
   const m = mine(pool);
@@ -92,7 +133,7 @@ export async function withItemLock<T>(
   // releasing. Taking it again from another connection would block on ourselves.
   if (owns(pool, workItemId)) return fn();
 
-  const client = await pool.connect();
+  const client = await locks(pool).connect();
   enter(pool, workItemId);
   try {
     await client.query(`select pg_advisory_lock(${KEY})`, [workItemId]);
@@ -128,7 +169,7 @@ export async function tryItemLock(
     return true;
   }
 
-  const client = await pool.connect();
+  const client = await locks(pool).connect();
   try {
     const { rows } = await client.query<{ got: boolean }>(
       `select pg_try_advisory_lock(${KEY}) as got`,

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import type { Pool } from './db.js';
@@ -13,7 +14,7 @@ import {
   type PlaneGroup,
 } from './planegroups.js';
 import { approveTakeover } from './assignment.js';
-import { NameBook, isUuid, nameHint, resolveIds, resolveNames } from './names.js';
+import { NameBook, isUuid, nameHint, resolveIds, resolveNames, type Kind } from './names.js';
 import type { PlaneClient } from './plane.js';
 import { mapTextBlocks, projectToolResult } from './projection.js';
 import { checkToolCall } from './toolpolicy.js';
@@ -412,7 +413,41 @@ interface ApprovalDetail {
  * would be exactly as trustworthy as `takeover: true` was — a boolean the model
  * sets to assert that somebody agreed.
  */
+/** Our own tools read label names themselves. See `resolveIds`. */
+const NATIVE_TAKES_NAMES: ReadonlySet<Kind> = new Set<Kind>(['label']);
+
 const GRANT_FIELDS = ['approvedBy'];
+
+/**
+ * Proof that a grant field was written by this process and not by the caller.
+ *
+ * Stripping `approvedBy` from a tool call's arguments covered MCP and left the
+ * REST route wide open: the same endpoint read the field straight off the body,
+ * so `POST /v1/gather {"approvedBy": "human:anyone"}` moved the items and wrote
+ * a named approver on the board who had never been asked. The approval was
+ * exactly as trustworthy as the boolean it replaced, one door over.
+ *
+ * So the yes travels with a secret only this process knows, on a header set by
+ * the dispatch below and nowhere else, and an endpoint discards a grant that
+ * arrives without it. Random per process: it never leaves memory, so there is
+ * nothing to configure and nothing to leak.
+ */
+export const GRANT_PROOF = randomBytes(24).toString('base64url');
+export const GRANT_HEADER = 'x-sync-grant';
+
+/**
+ * The request body with any grant field the caller wrote for itself removed.
+ * Every endpoint that honours one reads its body through here.
+ */
+export function withoutForgedGrants<T extends Record<string, unknown>>(
+  headers: Record<string, unknown>,
+  body: T,
+): T {
+  if (headers[GRANT_HEADER] === GRANT_PROOF) return body;
+  const out = { ...body };
+  for (const f of GRANT_FIELDS) delete out[f];
+  return out;
+}
 
 /**
  * Put the takeover to a human, and record their answer if they say yes.
@@ -497,6 +532,7 @@ export async function callTool(
           new NameBook(deps.rest),
           withProject,
           projectArg(withProject) ?? actor.defaultProjectId,
+          NATIVE_TAKES_NAMES,
         )
       : withProject;
     // Before anything is built from them. A model that sent `approvedBy` is not
@@ -514,6 +550,7 @@ export async function callTool(
           authorization,
           ...(deps.session ? { 'x-sync-session': deps.session } : {}),
           ...(body ? { 'content-type': 'application/json' } : {}),
+          ...(grant ? { [GRANT_HEADER]: GRANT_PROOF } : {}),
         },
         ...(body ? { payload: { ...(body as object), ...grant } } : {}),
       });
@@ -641,7 +678,11 @@ export async function callTool(
   // name is guarded the same as one written by id.
   const named = book ? await resolveIds(book, forwarded, projectId) : forwarded;
 
-  const checked = await checkToolCall({ pool: deps.pool, actor }, upstreamName, named);
+  const checked = await checkToolCall(
+    { pool: deps.pool, actor, ...(deps.rest ? { plane: deps.rest } : {}), projectId },
+    upstreamName,
+    named,
+  );
   const raw =
     (await detachParent(deps, actor, upstreamName, checked)) ??
     (await deps.plane.call(actor.planeToken, upstreamName, checked));

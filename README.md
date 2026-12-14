@@ -170,8 +170,28 @@ curl -sS -X DELETE https://<gateway-host>/v1/agent-tokens/worker-1 \
 `claude mcp logout` only clears the local copy. Use the call above when a token
 may have leaked or a machine is gone.
 
+### Projects kept by hand
+
+For a Plane project people maintain themselves, restrict what agents may change:
+
+```bash
+docker compose exec gateway node dist/cli.js project-mode <project-uuid> annotate
+docker compose exec gateway node dist/cli.js project-mode            # list restrictions
+docker compose exec gateway node dist/cli.js project-mode <project-uuid> full
+```
+
+Agents there may comment, change an item's state (not to Cancelled) and add to
+an "Agent notes" block at the foot of its description with `notes`. Nothing else
+lands, from any tool or from the gateway itself: no new items, labels, relations
+or assignees, no claims, and no claim or review comments. The switch refuses
+while an agent holds work in the project; `--force` ends those holds and puts
+each item back as it was found first. See "Projects kept by hand" in
+[`docs/architecture.md`](docs/architecture.md).
+
 The stdio bridge in `mcp/` is there for clients that cannot speak HTTP transport.
-Both doors lead to the same catalogue and the same policy.
+Both doors lead to the same catalogue and the same policy. It serves the tools
+only: nothing behind it keeps a lease alive, so a client using it extends its own
+over `POST /v1/heartbeat`.
 
 [`docs/onboarding.md`](docs/onboarding.md) has the full walkthrough, troubleshooting,
 what belongs in `CLAUDE.md`/`AGENTS.md`, and how to wire this into project creation.
@@ -188,7 +208,7 @@ when an agent is actually working an item.
 
 ## The tool surface
 
-One MCP server, 27 tools, two halves.
+One MCP server, 30 tools, two halves.
 
 **Ours — coordination.** Plane has no equivalent for any of these.
 
@@ -203,13 +223,16 @@ board     → where does this stand?   (progress per module, live leases)
 decompose → break an item up         (one call, not N)
 gather    → file loose items under one parent (the inverse of decompose)
 claim     → take it atomically      (returns an epoch — keep it)
-complete  → finish, with evidence   (epoch required)
+complete  → finish, with evidence   (done, or In Review while a person has it)
 release   → hand it back
 constrain → a requirement on work that already exists (not a new task)
+notes     → an entry in the item's "Agent notes" block (the only description edit in a hand-kept project)
 link      → blocked_by / duplicate / relates_to
 unlink    → that dependency is not real (retracts; Plane cannot delete)
 held      → what am I holding? (call after a restart)
 history   → has this been attempted? (claims, expiries, how it ended)
+intake    → what have people outside the team asked for? (invisible to every other tool)
+triage    → answer one: accept / duplicate / snooze, or decline with a person's yes
 ```
 
 There is no `heartbeat`. An item stays yours for as long as you are working on it:
@@ -289,11 +312,10 @@ Run `proxy_e2e.py` after any change to the tool surface: it checks that a non-ho
 cannot set `assignees` or `state` through Plane's own `update_issue`, that harmless
 edits still work, and that attribution survives the proxy.
 
-The unit tests need Postgres. `deploy/docker-compose.yml` provides it; point
-`GATEWAY_DATABASE_URL` at it if it is not on `localhost:15432`.
-
-Without a stack — a fresh checkout, or a box where Plane is not running — one
-container is enough:
+The unit tests need Postgres on `localhost:15432`, or wherever
+`GATEWAY_DATABASE_URL` points. The deployed stack does not provide it: `plane-db`
+in `deploy/docker-compose.yml` publishes no host port, on purpose. One container
+is enough, with or without a stack running:
 
 ```bash
 docker run -d --name sync-test-db -p 127.0.0.1:15432:5432 \

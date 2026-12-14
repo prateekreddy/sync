@@ -37,7 +37,7 @@
 import type { Pool } from './db.js';
 import { log } from './log.js';
 import { mirrorReclaim, mirrorReturn } from './mirror.js';
-import type { PlaneClient, WorkItem } from './plane.js';
+import { isReviewState, type PlaneClient, type WorkItem } from './plane.js';
 
 /**
  * The five ways the two sides disagree, kept distinct because the right response
@@ -173,6 +173,17 @@ export function classify(
   items: Pick<WorkItem, 'id' | 'assignees' | 'state'>[],
   leases: LeaseRow[],
   groupOf: (stateId: string) => string | undefined,
+  /**
+   * Is this item parked in the project's review state?
+   *
+   * Such an item is in a `started` state, under its author's name, with no live
+   * lease — which is word for word the description of `staleAssignee`, the one
+   * class this pass repairs, and the repair is to send it back to Todo with
+   * nobody on it. Fifteen minutes after an agent handed work over for review the
+   * gateway would have undone the handover itself. It is not drift: it is the
+   * intended resting place of finished work, so nothing here reports it.
+   */
+  inReview: (item: Pick<WorkItem, 'id' | 'assignees' | 'state'>) => boolean = () => false,
 ): Drift[] {
   const byId = new Map(items.map((i) => [i.id, i]));
   const leased = new Set(leases.map((l) => l.work_item_id));
@@ -245,6 +256,7 @@ export function classify(
     // pool is exactly right.
     if (
       group === 'started' &&
+      !inReview(item) &&
       assignees?.length &&
       l.plane_user_id &&
       assignees.includes(l.plane_user_id)
@@ -273,6 +285,9 @@ export function classify(
   for (const i of items) {
     if (live.has(i.id)) continue;
     if (groupOf(i.state) !== 'started') continue;
+    // Waiting on a reviewer, by hand or by a completion. Not work in progress
+    // that nobody is doing, which is what both classes below mean.
+    if (inReview(i)) continue;
     if (i.assignees?.length) {
       if (leased.has(i.id)) continue;
       out.push({
@@ -303,7 +318,7 @@ export async function leasesOf(pool: Pool, projectId: string): Promise<LeaseRow[
             l.holder,
             (l.state = 'held' and l.expires_at > now())               as live,
             (l.mirrored = false or l.pending_mirror is not null)      as owed,
-            t.plane_user_id
+            coalesce(l.assigned_to, t.plane_user_id) as plane_user_id
        from lease l
        left join agent_token t on l.holder = 'agent:' || t.name
       where l.project_id = $1`,
@@ -332,7 +347,8 @@ export async function reconcile(
   ]);
 
   const groups = new Map(states.map((s) => [s.id, s.group]));
-  const drift = classify(items, leases, (id) => groups.get(id));
+  const reviewStates = new Set(states.filter(isReviewState).map((s) => s.id));
+  const drift = classify(items, leases, (id) => groups.get(id), (i) => reviewStates.has(i.state));
 
   const counts = { ...EMPTY };
   for (const d of drift) counts[d.kind] += 1;
@@ -389,13 +405,18 @@ export async function reconcile(
 export async function reconcileAll(
   plane: PlaneClient,
   pool: Pool,
-  opts: { repair?: boolean; ceiling?: number } = {},
+  opts: { repair?: boolean; ceiling?: number; restricted?: ReadonlySet<string> } = {},
 ): Promise<Reconciliation[]> {
-  const projects = await plane.listProjects();
+  // Projects kept by hand have no leases, so every started item there would
+  // read as drift and the repairs would write to a board agents may not shape.
+  const { restricted, ...rest } = opts;
+  const projects = (await plane.listProjects()).filter(
+    (p) => !restricted?.has(p.id.toLowerCase()),
+  );
   const out: Reconciliation[] = [];
   for (const p of projects) {
     try {
-      out.push(await reconcile(plane, pool, { projectId: p.id, ...opts }));
+      out.push(await reconcile(plane, pool, { projectId: p.id, ...rest }));
     } catch (err) {
       log.warn({ err, projectId: p.id }, 'reconciliation failed for a project');
     }

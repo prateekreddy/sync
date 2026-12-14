@@ -246,10 +246,10 @@ export async function gatewayWrites(pool: Pool, workItemIds?: string[]): Promise
   if (ids && ids.length === 0) return new Map();
 
   const { rows } = await pool.query<{ work_item_id: string; plane_user_id: string }>(
-    `select l.work_item_id, t.plane_user_id
+    `select l.work_item_id, coalesce(l.assigned_to, t.plane_user_id) as plane_user_id
        from lease l
-       join agent_token t on l.holder = 'agent:' || t.name
-      where t.plane_user_id is not null
+       left join agent_token t on l.holder = 'agent:' || t.name
+      where coalesce(l.assigned_to, t.plane_user_id) is not null
         and (l.state = 'held' or l.mirrored = false or l.pending_mirror is not null)
         ${ids ? 'and l.work_item_id = any($1::uuid[])' : ''}`,
     ids ? [ids] : [],

@@ -98,11 +98,19 @@ async function appendCriterion(
   // like two different requirements that happen to read alike.
   if (existing.includes(criterion)) return;
 
-  const html = existing.includes(`<p><strong>${CRITERIA_HEADING}</strong></p>`)
-    ? // Extend the list that is already there rather than starting a second
-      // heading, which would split one item's criteria into two places.
-      existing.replace(/<\/ul>(?![\s\S]*<\/ul>)/, `${criterion}</ul>`)
-    : `${existing}<p><strong>${CRITERIA_HEADING}</strong></p><ul>${criterion}</ul>`;
+  const LAST_LIST_END = /<\/ul>(?![\s\S]*<\/ul>)/;
+  const html =
+    existing.includes(`<p><strong>${CRITERIA_HEADING}</strong></p>`) && LAST_LIST_END.test(existing)
+      ? // Extend the list that is already there rather than starting a second
+        // heading, which would split one item's criteria into two places.
+        //
+        // A function, not a string: in a replacement STRING `$&`, `$'` and
+        // `` $` `` are instructions, so a requirement quoting shell — `$'\n'` —
+        // spliced the rest of the description into the list item.
+        existing.replace(LAST_LIST_END, () => `${criterion}</ul>`)
+      : // No heading, or a heading whose list somebody has since edited away.
+        // The second case used to replace nothing and report success.
+        `${existing}<p><strong>${CRITERIA_HEADING}</strong></p><ul>${criterion}</ul>`;
 
   await plane.updateWorkItem(projectId, item.id, { description_html: html });
 }
@@ -161,7 +169,9 @@ export async function constrain(
     }
   }
 
-  if (!input.proof) {
+  // Nothing landed, so there is nothing for a proof to verify. Capturing it
+  // anyway left an item claiming to check a requirement nobody was given.
+  if (!input.proof || constrained.length === 0) {
     return { constrained, failed, complete: failed.length === 0 };
   }
 

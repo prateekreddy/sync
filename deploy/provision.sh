@@ -22,8 +22,13 @@
 # created, because people mint their own through the browser sign-in or
 # /v1/agent-tokens, and an unused agent is a real Plane account with real access.
 #
-# Idempotent — safe to re-run to add agents or repair a half-finished setup. It
-# never prints a token it did not just create, because only hashes are kept.
+# Idempotent — safe to re-run to add agents or repair a half-finished setup. An
+# agent that already has an active gateway token KEEPS it: re-running with the
+# same --agents list issues tokens only for the names that have none, and says
+# which it skipped. Pass --rotate to replace the token of every agent listed,
+# which disconnects whatever is using the old one.
+#
+# It never prints a token it did not just create, because only hashes are kept.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -35,6 +40,10 @@ cd "$(dirname "$0")"
 # does not need to guess; --agents is still here for the case where a script
 # genuinely wants them up front.
 AGENTS=""
+# Off unless asked. Issuing a token for a name that has one replaces it, and this
+# script used to do that for every agent on every run -- under a header calling
+# it safe to re-run. Adding worker-3 silently disconnected worker-1 and worker-2.
+ROTATE=0
 # Also empty, for the same reason as AGENTS. This used to create a project called
 # "Sync Platform" on every run whether the deployment wanted one or not, so an
 # install whose work lives in projects made elsewhere got a permanently empty
@@ -53,11 +62,14 @@ WS_NAME="${WS_NAME:-Sync}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --agents)     AGENTS="$2"; shift 2 ;;
+    --rotate)     ROTATE=1; shift ;;
     --project)    PROJECT_NAME="$2"; shift 2 ;;
     --identifier) PROJECT_ID_PREFIX="$2"; shift 2 ;;
     --email)      ADMIN_EMAIL="$2"; shift 2 ;;
     --workspace)  WS_SLUG="$2"; shift 2 ;;
-    -h|--help)    sed -n '2,26p' "$0"; exit 0 ;;
+    # The whole header, however long it grows; a pinned line range goes stale
+    # the day the header gains a paragraph.
+    -h|--help)    sed -n '2,/^set /{/^set /!p;}' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -141,13 +153,27 @@ echo "reaching Plane at ${BASE}"
 echo "provisioning workspace '${WS_SLUG}'${AGENTS:+ and agents: ${AGENTS}}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(openssl rand -base64 18 | tr -d '\n=+/' | cut -c1-16)}"
 
-RAW=$(dc exec -T \
+# Secrets stay off the command line throughout this script. A process's
+# arguments are readable by every user on the host for as long as it runs, and
+# `docker compose exec -e ADMIN_PASSWORD=…` is an argument like any other.
+#
+# So the password travels on stdin, as one line ahead of provision.py that puts
+# it in the environment that script already reads. `manage.py shell` executes
+# its whole stdin as one program, so the line runs first. repr() makes it a
+# Python literal whatever the password contains; the value reaches python3 here
+# through the environment, not as an argument.
+with_admin_password() {
+  ADMIN_PASSWORD="$ADMIN_PASSWORD" python3 -c \
+    'import os; print("import os; os.environ[\"ADMIN_PASSWORD\"] = " + repr(os.environ["ADMIN_PASSWORD"]))'
+  cat provision.py
+}
+
+RAW=$(with_admin_password | dc exec -T \
   -e ADMIN_EMAIL="$ADMIN_EMAIL" \
-  -e ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   -e WS_SLUG="$WS_SLUG" \
   -e WS_NAME="$WS_NAME" \
   -e AGENTS="$AGENTS" \
-  api python manage.py shell < provision.py)
+  api python manage.py shell)
 
 JSON=$(printf '%s' "$RAW" | sed -n 's/^PROVISION_JSON://p' | tail -1)
 [ -n "$JSON" ] && [ "${JSON#\{}" != "$JSON" ] || {
@@ -241,15 +267,19 @@ if [ -n "$PROJECT_ID_PREFIX" ] || [ -n "$PROJECT_NAME" ]; then
     MEMBER_IDS="$MEMBER_IDS $(jq_ "['agents']['${name}']['user_id']")"
   done
 
+  # The token goes in the environment, not the argument list -- see the note on
+  # secrets in step 2.
   # shellcheck disable=SC2086
-  PROJECT_ID=$(python3 plane_api.py "$BASE" "$ADMIN_TOKEN" "$WS_SLUG" \
+  PROJECT_ID=$(PLANE_API_TOKEN="$ADMIN_TOKEN" python3 plane_api.py "$BASE" "$WS_SLUG" \
     "$PROJECT_NAME" "$PROJECT_ID_PREFIX" $MEMBER_IDS)
 fi
 
 # ── 5. record what the gateway needs, then start it ──────────────────────────
-python3 - "$JSON" "$PROJECT_ID" "$WS_SLUG" <<'PY'
-import json, re, sys
-data, project_id, slug = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+# $JSON holds the admin's API token and every agent's, so it is handed over in
+# the environment rather than as an argument.
+PROVISION_JSON="$JSON" python3 - "$WS_SLUG" <<'PY'
+import json, os, re, sys, tempfile
+data, slug = json.loads(os.environ['PROVISION_JSON']), sys.argv[1]
 env = open('.env').read()
 
 def put(key, value):
@@ -260,10 +290,10 @@ def put(key, value):
 
 put('PLANE_API_KEY', data['admin_token'])
 put('PLANE_WORKSPACE_SLUG', slug)
-# Only when a project was provisioned. Writing an empty value would look like a
-# configured default that resolves to nothing.
-if project_id:
-    put('PLANE_PROJECT_ID', project_id)
+# No project id is recorded. This used to write PLANE_PROJECT_ID, which nothing
+# reads: a token carries its own default project, and the gateway serves every
+# project its account is in. A setting that looks configured and does nothing is
+# how somebody ends up editing it and wondering why nothing changed.
 
 # Compose reads COMPOSE_PROFILES from this file, so from here on a plain
 # `docker compose up -d` brings the gateway up with everything else. Append
@@ -274,7 +304,24 @@ active = [p for p in (m.group(1).split(',') if m else []) if p]
 if 'gateway' not in active:
     active.append('gateway')
 put('COMPOSE_PROFILES', ','.join(active))
-open('.env', 'w').write(env)
+
+# Replaced by rename, never rewritten in place. This file holds
+# GATEWAY_TOKEN_KEY, and every stored Plane token is unrecoverable without it --
+# `open('.env', 'w')` truncates first, so a crash or a full disk between the
+# truncate and the write left an empty file where the only copy of that key had
+# been. The temporary file is beside it (rename is atomic only within one
+# filesystem) and 0600 from the moment it exists: mkstemp creates it that way.
+fd, tmp = tempfile.mkstemp(dir='.', prefix='.env.', suffix='.tmp')
+try:
+    with os.fdopen(fd, 'w') as f:
+        f.write(env)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, '.env')
+except BaseException:
+    os.unlink(tmp)
+    raise
 PY
 
 # Re-read BEFORE calling Compose, not after. This script exported the old values
@@ -362,11 +409,33 @@ fi
 # token that sits behind it: a Plane Member key lets an agent set `assignees`
 # directly, which silently bypasses the lease and puts two agents on one item.
 if [ -n "$AGENTS" ]; then
+  # Who already has a token. Issuing one for a name that has one REPLACES it, so
+  # without this a re-run to add one agent disconnected all the others.
+  #
+  # A failed listing is not an empty one. Reading it as "nobody has a token"
+  # would rotate every agent on exactly the run where the gateway is unwell, so
+  # it stops here instead -- unless --rotate said replacing them is the intent,
+  # in which case the list is not needed at all.
+  ACTIVE=""
+  if [ "$ROTATE" -eq 0 ]; then
+    LISTING=$(dc exec -T gateway node dist/cli.js list-tokens) || {
+      echo "could not list the gateway's existing tokens, so cannot tell which agents already have one." >&2
+      echo "Nothing was issued. Check: docker compose logs gateway — or pass --rotate to replace them all." >&2
+      exit 1
+    }
+    # `  ● name  for=…` is an active token, `○` a revoked one.
+    ACTIVE=$(printf '%s\n' "$LISTING" | awk '$1 == "●" { print $2 }')
+  fi
+
   echo
   echo "───────────────────────────────────────────────────────────────────────"
   echo " Agent credentials — shown once. Only hashes are stored."
   echo "───────────────────────────────────────────────────────────────────────"
   for name in $(printf '%s' "$AGENTS" | tr ',' ' '); do
+    if printf '%s\n' "$ACTIVE" | grep -qxF -- "$name"; then
+      printf '  %-12s %s\n' "$name" "kept — already has an active token (--rotate to replace it)"
+      continue
+    fi
     uid=$(jq_ "['agents']['${name}']['user_id']")
     ptok=$(jq_ "['agents']['${name}']['token']")
     # The principal is the human the agent acts for, and it ends up in
@@ -378,6 +447,10 @@ if [ -n "$AGENTS" ]; then
     # Bound to a project only if there is one. An agent with no default names a
     # project on every call, which is the documented behaviour — passing an
     # empty --project instead would bind it to nothing and fail later.
+    #
+    # --plane-token is the one secret still passed as an argument. cli.js reads
+    # it from nowhere else, so it cannot be moved to stdin or the environment
+    # from here; that needs an option on the CLI.
     gtok=$(dc exec -T gateway node dist/cli.js issue-token \
         --name "$name" --principal "human:${ADMIN_EMAIL}" \
         --plane-user "$uid" --plane-token "$ptok" \
@@ -385,6 +458,24 @@ if [ -n "$AGENTS" ]; then
       | grep -oE 'sync_agent_[a-f0-9]+' | head -1)
     printf '  %-12s %s\n' "$name" "$gtok"
   done
+fi
+
+# The address agents dial, when .env knows it. Nothing in the stack can work out
+# a public hostname for itself, so it is read rather than guessed:
+# GATEWAY_PUBLIC_URL is what the gateway itself advertises (gen-env.sh
+# --behind-proxy writes it), and SYNC_GATEWAY_URL overrides it for this summary
+# alone. With neither, the placeholder is printed and explained -- a made-up
+# address here would be pasted into every agent's config.
+GW_SHOWN="${SYNC_GATEWAY_URL:-${GATEWAY_PUBLIC_URL:-}}"
+GW_SHOWN="${GW_SHOWN%/}"
+if [ -n "$GW_SHOWN" ]; then
+  GW_NOTE=" Send tokens over TLS: they are bearer credentials."
+else
+  GW_SHOWN="<gateway-url>"
+  GW_NOTE=" <gateway-url> is however this gateway is reachable from the agent, e.g.
+ https://mcp.your-host, or http://<this-host>:${GATEWAY_LISTEN_PORT:-8787}
+ on a trusted network. Set GATEWAY_PUBLIC_URL (or SYNC_GATEWAY_URL) in .env
+ to have it printed. Send tokens over TLS: they are bearer credentials."
 fi
 
 cat <<EOF
@@ -397,7 +488,7 @@ cat <<EOF
 
  Point each agent at it, with that agent's token from above:
 
-   claude mcp add --transport http sync <gateway-url>/mcp \\
+   claude mcp add --transport http sync ${GW_SHOWN}/mcp \\
      --header "Authorization: Bearer <token>"
 
  Nothing to install on the agent box, and no project to configure — the
@@ -407,16 +498,14 @@ cat <<EOF
  Anyone else can onboard themselves, without this script and without a
  shell here, using no token on the command line at all:
 
-   claude mcp add --transport http sync <gateway-url>/mcp
+   claude mcp add --transport http sync ${GW_SHOWN}/mcp
    claude mcp login sync
 
  They sign in with their own Plane personal token and get an agent scoped
  to them. Set GATEWAY_PUBLIC_URL in .env so sign-in advertises the right
  address; MINT_TOKENS=off disables self-service entirely.
 
- <gateway-url> is however this gateway is reachable from the agent, e.g.
- https://mcp.your-host, or http://<this-host>:${GATEWAY_LISTEN_PORT:-8787}
- on a trusted network. Send tokens over TLS: they are bearer credentials.
+${GW_NOTE}
 ───────────────────────────────────────────────────────────────────────
 EOF
 

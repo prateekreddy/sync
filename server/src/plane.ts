@@ -1,4 +1,9 @@
 import { GatewayError } from './errors.js';
+import { log } from './log.js';
+import { effectsOfFields, targetsOfFields, type Write } from './modes.js';
+
+/** Asked before every write this client sends. See modes.ts. */
+export type WriteCheck = (w: Write) => Promise<void>;
 
 export interface WorkItem {
   id: string;
@@ -33,6 +38,52 @@ export interface State {
   name: string;
   group: 'backlog' | 'unstarted' | 'started' | 'completed' | 'cancelled';
   default: boolean;
+}
+
+/**
+ * What the review state is called when the gateway has to create one, and the
+ * name it looks for first. Set REVIEW_STATE to match a board that calls it
+ * something else.
+ */
+export const REVIEW_STATE_NAME = process.env['REVIEW_STATE']?.trim() || 'In Review';
+
+/**
+ * Is this the state where finished work waits for a person?
+ *
+ * Plane's state groups stop at backlog / unstarted / started / completed /
+ * cancelled, so "in review" can only be a `started` state with a telling name.
+ * Defined once because four things turn on it and must agree: where a
+ * completion that awaits review lands, which `started` state a claim must NOT
+ * pick, what the readiness gate says about the item, and what reconciliation
+ * leaves alone. A second copy of this test is how one of them would come to
+ * send reviewed work back to the pool.
+ */
+export function isReviewState(s: Pick<State, 'name' | 'group'>): boolean {
+  if (s.group !== 'started') return false;
+  const name = s.name.trim().toLowerCase();
+  return name === REVIEW_STATE_NAME.toLowerCase() || /\breview\b/.test(name);
+}
+
+/** Plane's intake status codes. */
+export const INTAKE_STATUS = { pending: -2, declined: -1, snoozed: 0, accepted: 1, duplicate: 2 } as const;
+
+/** One row of a project's intake queue. */
+export interface IntakeItem {
+  id: string;
+  status: number;
+  /** The work item behind the submission. */
+  issue?: string;
+  issue_detail?: {
+    id?: string;
+    name?: string;
+    description_html?: string;
+    priority?: WorkItem['priority'];
+    sequence_id?: number;
+    created_at?: string;
+  };
+  snoozed_till?: string | null;
+  duplicate_to?: string | null;
+  created_at?: string;
 }
 
 /**
@@ -113,6 +164,27 @@ export class PlaneClient {
    * is cheap to tolerate.
    */
   private itemCache = new Map<string, { at: number; bySequence: Map<string, number> }>();
+  /**
+   * The client this one was scoped from, when it was. Set by `as()`.
+   *
+   * Almost every write should carry the agent's own byline, which is what `as()`
+   * is for. A few cannot: Plane limits state changes and intake decisions to
+   * project admins, and an agent minted from an ordinary member's token is not
+   * one. Those go out through here, as the gateway's own account, and say so in
+   * a comment rather than failing for a permission the caller was never going
+   * to have.
+   */
+  private service?: PlaneClient;
+  /**
+   * Asked before every write, shared with every `as()` view of this client.
+   *
+   * Here rather than at each caller because every gateway write to Plane passes
+   * through these methods — routes, the outbox drain, the review and
+   * reconciliation sweeps — and a check placed in each of those is a check the
+   * next one added will not have. Unset in tests that build a client directly,
+   * which is "no project is restricted".
+   */
+  private guard?: WriteCheck | undefined;
 
   constructor(
     private readonly baseUrl: string,
@@ -138,17 +210,35 @@ export class PlaneClient {
     scoped.identifierCache = this.identifierCache;
     scoped.moduleCache = this.moduleCache;
     scoped.itemCache = this.itemCache;
+    scoped.service = this.service ?? this;
+    scoped.guard = this.guard;
     return scoped;
+  }
+
+  /** Install the write check. Call once, on the root client, before any `as()`. */
+  guardWith(check: WriteCheck): this {
+    this.guard = check;
+    return this;
+  }
+
+  /** Run the write check, if one is installed. */
+  async checkWrite(w: Write): Promise<void> {
+    if (this.guard) await this.guard(w);
   }
 
   private get root() {
     return `${this.baseUrl.replace(/\/$/, '')}/api/v1/workspaces/${this.workspaceSlug}`;
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    maxRetries = this.maxRetries,
+  ): Promise<T> {
     let lastErr: unknown;
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       let res: Response;
       try {
         res = await fetch(this.root + path, {
@@ -232,9 +322,13 @@ export class PlaneClient {
       }>('GET', url);
 
       out.push(...(page.results ?? []));
-      if (!page.next_page_results || !page.next_cursor) break;
+      if (!page.next_page_results || !page.next_cursor) return out;
       cursor = page.next_cursor;
     }
+    // Ran out of pages, not of rows. Everything past here is missing from every
+    // count and gate built on this listing, so it is said rather than returned as
+    // if it were the whole answer.
+    log.error({ path, rows: out.length }, 'plane listing truncated at the page cap; results are incomplete');
     return out;
   }
 
@@ -340,15 +434,51 @@ export class PlaneClient {
   }
 
 
-  createWorkItem(projectId: string, body: Record<string, unknown>): Promise<WorkItem> {
-    return this.request<WorkItem>('POST', `/projects/${projectId}/work-items/`, body);
+  async createWorkItem(projectId: string, body: Record<string, unknown>): Promise<WorkItem> {
+    await this.checkWrite({
+      projectId,
+      effects: ['create'],
+      targets: targetsOfFields(body),
+      what: 'create a work item',
+    });
+    const created = await this.request<WorkItem>('POST', `/projects/${projectId}/work-items/`, body);
+    // The number cache learns about it now, not at its next refresh: a capture
+    // followed straight away by `claim("SYNC-99")` was otherwise told there is no
+    // such item, for up to a minute, about the item it had just been handed.
+    if (created?.id && typeof created.sequence_id === 'number') {
+      this.itemCache.get(projectId)?.bySequence.set(created.id, created.sequence_id);
+    }
+    return created;
   }
 
-  updateWorkItem(projectId: string, id: string, body: Record<string, unknown>): Promise<WorkItem> {
+  async updateWorkItem(projectId: string, id: string, body: Record<string, unknown>): Promise<WorkItem> {
+    await this.checkWrite({
+      projectId,
+      effects: effectsOfFields(body),
+      state: body['state'] ?? body['state_id'],
+      targets: targetsOfFields(body),
+      what: `update ${Object.keys(body).join(', ') || 'a work item'}`,
+    });
     return this.request<WorkItem>('PATCH', `/projects/${projectId}/work-items/${id}/`, body);
   }
 
-  comment(projectId: string, id: string, html: string): Promise<unknown> {
+  /**
+   * Rewrite a description whose only change is its agent notes block.
+   *
+   * Its own method, and its own effect, because a restricted project permits
+   * this and not an ordinary description write — and the difference is not
+   * visible in the request. The caller (notes.ts) is what guarantees the text
+   * above the block is untouched; this is the only path that may claim it.
+   */
+  async writeNotes(projectId: string, id: string, descriptionHtml: string): Promise<WorkItem> {
+    await this.checkWrite({ projectId, effects: ['notes'], what: 'notes' });
+    return this.request<WorkItem>('PATCH', `/projects/${projectId}/work-items/${id}/`, {
+      description_html: descriptionHtml,
+    });
+  }
+
+  async comment(projectId: string, id: string, html: string): Promise<unknown> {
+    await this.checkWrite({ projectId, effects: ['comment'], what: 'comment' });
     return this.request('POST', `/projects/${projectId}/work-items/${id}/comments/`, {
       comment_html: html,
     });
@@ -359,12 +489,13 @@ export class PlaneClient {
     return this.request<Relations>('GET', `/projects/${projectId}/work-items/${id}/relations/`);
   }
 
-  relate(
+  async relate(
     projectId: string,
     id: string,
     relationType: RelationType,
     related: string[],
   ): Promise<unknown> {
+    await this.checkWrite({ projectId, effects: ['relate'], targets: related, what: `relate (${relationType})` });
     return this.request('POST', `/projects/${projectId}/work-items/${id}/relations/`, {
       relation_type: relationType,
       issues: related,
@@ -529,6 +660,7 @@ export class PlaneClient {
    * listing and why a rollup costs a separate call.
    */
   async addToModule(projectId: string, moduleId: string, issues: string[]): Promise<unknown> {
+    await this.checkWrite({ projectId, effects: ['membership'], targets: issues, what: 'add to a module' });
     const res = await this.request(
       'POST',
       `/projects/${projectId}/modules/${moduleId}/module-issues/`,
@@ -545,6 +677,63 @@ export class PlaneClient {
       `/work-items/search/?search=${encodeURIComponent(query)}`,
     );
     return (res.issues ?? []) as never;
+  }
+
+  /**
+   * Whether this project has Plane's intake switched on.
+   *
+   * Asked separately because the intake listing cannot say: with the feature off
+   * it answers with an empty list, exactly as an empty queue does, and "nothing
+   * is waiting" and "nothing can arrive" need different advice.
+   */
+  async intakeEnabled(projectId: string): Promise<boolean> {
+    const p = await this.request<{ intake_view?: boolean }>('GET', `/projects/${projectId}/`);
+    return p.intake_view === true;
+  }
+
+  /**
+   * Everything in a project's intake queue, decided or not.
+   *
+   * The only way to see these at all: a submission lives in a `triage` state
+   * until somebody accepts it, and Plane leaves that state out of the work-item
+   * listing, the single-item read and search. Plane ignores a status filter
+   * here, so the caller filters.
+   */
+  listIntake(projectId: string): Promise<IntakeItem[]> {
+    return this.listAll<IntakeItem>(`/projects/${projectId}/intake-issues/`);
+  }
+
+  /**
+   * The first page of the intake queue, asked once and never retried.
+   *
+   * For `board`, which only wants to say "something is waiting" and must not
+   * get slower to say it: a Plane that is struggling should cost the board this
+   * one field, not the retry ladder on top of every read.
+   */
+  async peekIntake(projectId: string): Promise<IntakeItem[]> {
+    const page = await this.request<{ results?: IntakeItem[] }>(
+      'GET',
+      `/projects/${projectId}/intake-issues/?per_page=100`,
+      undefined,
+      0,
+    );
+    return page.results ?? [];
+  }
+
+  /**
+   * Record a triage decision. `issueId` is the work item's id, not the intake
+   * record's — that is how Plane keys the route.
+   *
+   * Sent as the gateway's own account: Plane applies a status change only for a
+   * project admin, and silently ignores it from anyone else.
+   */
+  async decideIntake(projectId: string, issueId: string, body: Record<string, unknown>): Promise<IntakeItem> {
+    await this.checkWrite({ projectId, effects: ['intake'], what: 'triage' });
+    return (this.service ?? this).request<IntakeItem>(
+      'PATCH',
+      `/projects/${projectId}/intake-issues/${issueId}/`,
+      body,
+    );
   }
 
   /** States change rarely; caching keeps readiness checks off the rate limit. */
@@ -578,6 +767,7 @@ export class PlaneClient {
    * exactly what makes label routing useless.
    */
   async createLabel(projectId: string, name: string, color = '#6B7280'): Promise<Label> {
+    await this.checkWrite({ projectId, effects: ['structure'], what: 'create a label' });
     const label = await this.request<Label>('POST', `/projects/${projectId}/labels/`, {
       name,
       color,
@@ -596,9 +786,70 @@ export class PlaneClient {
     return new Map((await this.labels(projectId)).map((l) => [l.id, l.name.toLowerCase()]));
   }
 
+  /**
+   * The state the gateway moves an item to for a given group.
+   *
+   * The project's default state if it is in the group, else the first one that
+   * is not a review state. The second half matters only for `started`: a project
+   * with both "In Progress" and "In Review" in that group used to get whichever
+   * Plane listed first, so a claim could land an item in "In Review" — the
+   * column that means nobody is working it.
+   */
   async stateByGroup(projectId: string, group: State['group']): Promise<State | undefined> {
     const all = await this.states(projectId);
-    return all.find((s) => s.group === group && s.default) ?? all.find((s) => s.group === group);
+    return (
+      all.find((s) => s.group === group && s.default) ??
+      all.find((s) => s.group === group && !isReviewState(s)) ??
+      all.find((s) => s.group === group)
+    );
+  }
+
+  /**
+   * Where finished work waits for a person: the project's review state.
+   *
+   * Plane has no "review" state group, so this is a `started`-group state picked
+   * out by name — see `isReviewState`. Created when the project has none, because
+   * the alternative is the bug this exists to end: work that is finished and
+   * waiting on a reviewer has nowhere to sit, so it was sent back to Todo with
+   * nobody on it and read as work nobody had started.
+   *
+   * Created as the gateway's own account, since Plane lets only a project admin
+   * add a state. Returns undefined when it can neither find nor create one; the
+   * caller then leaves the item where it is, in progress under its author's
+   * name, which is still a truer board than Todo.
+   */
+  async reviewState(projectId: string): Promise<State | undefined> {
+    const find = (all: State[]) =>
+      all.find((s) => s.group === 'started' && s.name.trim().toLowerCase() === REVIEW_STATE_NAME.toLowerCase()) ??
+      all.find(isReviewState);
+
+    const hit = find(await this.states(projectId));
+    if (hit) return hit;
+
+    const admin = this.service ?? this;
+    // Outside the try below: a refusal is an answer, not a race to recover from.
+    // The caller already handles "no review state" by leaving the item where it is.
+    try {
+      await this.checkWrite({ projectId, effects: ['structure'], what: 'create a review state' });
+    } catch {
+      return undefined;
+    }
+    try {
+      const created = await admin.request<State>('POST', `/projects/${projectId}/states/`, {
+        name: REVIEW_STATE_NAME,
+        group: 'started',
+        color: '#8B5CF6',
+        description: 'Finished by its assignee and waiting on a person: a review, a merge, a sign-off.',
+      });
+      const cached = this.stateCache.get(projectId);
+      if (cached) cached.states = [...cached.states, created];
+      return created;
+    } catch {
+      // Lost a race with another request creating it, or Plane refused. Read
+      // again without the cache: the first case has an answer there.
+      this.stateCache.delete(projectId);
+      return find(await this.states(projectId).catch(() => []));
+    }
   }
 
   async stateGroupOf(projectId: string, stateId: string): Promise<State['group'] | undefined> {

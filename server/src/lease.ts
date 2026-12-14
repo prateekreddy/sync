@@ -180,7 +180,14 @@ export async function claim(pool: Pool, opts: ClaimOpts): Promise<Lease | null> 
      taken as (
      insert into lease as l
        (work_item_id, project_id, holder, holder_chain, epoch, state, expires_at, session_id)
-     values ($1, $2, $3, $4, 1, 'held', now() + make_interval(secs => $5), $6)
+     -- Never in a project kept by hand (modes.ts). The route refuses first with
+     -- a better message; this is what makes the refusal hold against an
+     -- operator switching the project while the claim is in flight. The switch
+     -- locks this table, so the two cannot interleave.
+     select $1::uuid, $2::uuid, $3::text, $4::text[], 1, 'held',
+            now() + make_interval(secs => $5::double precision), $6::text
+      where not exists (select 1 from project_mode m
+                         where m.project_id = $2::uuid and m.mode = 'annotate')
      on conflict (work_item_id) do update
         set holder       = excluded.holder,
             holder_chain = excluded.holder_chain,
@@ -207,6 +214,7 @@ export async function claim(pool: Pool, opts: ClaimOpts): Promise<Lease | null> 
             ended_at     = null,
             end_reason   = null,
             mirrored     = false,
+            assigned_to  = null,
             expiry_count = case when l.state = 'expired'
                                 then l.expiry_count else 0 end
       where l.state <> 'held' or l.expires_at <= now()

@@ -16,6 +16,10 @@ export function createPool(url = process.env.GATEWAY_DATABASE_URL): Pool {
     // Claim is a single statement; anything slower than this is a stuck backend,
     // and an agent waiting on it is worse than an agent told to retry.
     statement_timeout: 5_000,
+    // Fail rather than queue forever. An exhausted pool used to hang every
+    // request with no error anywhere; ten seconds of that is a refusal an agent
+    // can retry, where an unbounded wait is an outage nobody is told about.
+    connectionTimeoutMillis: 10_000,
   });
 }
 

@@ -13,7 +13,7 @@ you working, and two agents can take the same item. Stop and say so; see
 
 Two halves live on one MCP server. Do not confuse them:
 
-- **Coordination tools** — 17 of them — exist because Plane has no equivalent. They are the only
+- **Coordination tools** — 20 of them — exist because Plane has no equivalent. They are the only
   safe way to take work.
 
   | | Answers |
@@ -23,6 +23,7 @@ Two halves live on one MCP server. Do not confuse them:
   | `why` `tree` `history` | why not this one; what is under it — or, with no item, the top level; has it been tried before |
   | `claim` `complete` `release` | the loop |
   | `link` `unlink` `constrain` | typed edges; take a blocker back; a requirement on existing work |
+  | `notes` | an entry in the "Agent notes" block at the foot of an item's description |
   | `held` | what am I holding |
 
 - **Plane's own surface** — 10 tools, grouped by the thing they act on: `plane_cycles`, `plane_modules`,
@@ -34,6 +35,16 @@ Both halves are served *by the gateway*, not by anything installed here, so the 
 gateway deploy with nothing to reinstall. Treat the tool list you were handed as authoritative rather
 than this document: if a name here is missing, it moved upstream. Where the two halves collide on a
 name, the coordination tool wins and Plane's is dropped — nothing can shadow `claim`.
+
+**Some projects are kept by hand.** People maintain them in Plane themselves, and agents may help
+there but not add to them. In such a project you may read, comment (`plane_comments` `add`), change
+an item's state with `plane_issues` `update` passing only `state` (any state except Cancelled; no
+claim is needed or possible), and record what you found or changed with `notes`. Everything else is
+refused with a message saying the project is kept by hand: `capture`, `decompose`, `next`, `claim`,
+`link`, labels, assignees, the description itself, new items. When that happens, do not look for
+another route to the same change. Say it in a comment, or ask a person. Rule 1 (capture first)
+does not apply in those projects: a thing worth doing goes in a comment on the item you were
+looking at, or to the person you are working with. `board` says when a project is one of these.
 
 You almost never need to pass a project id: the gateway fills `projectId` / `project_id` from your
 token's binding. Pass one explicitly only when working outside your default project.
@@ -76,9 +87,25 @@ than submitting it.
    rather than becoming the third. Check it before claiming when you are naming an id, and right
    after when you let the gateway pick. It is a running total, not a timeline: counts, not attempts.
 4. **`complete`** — `outcome` is not a formality: it is the evidence. What you did, the PR link or
-   commit, and what you actually verified. `close` defaults to true; pass `close: false` to end the
-   lease and record the outcome while leaving the item open for someone else's half. Use **`release`**
-   with a reason when you are handing work back unfinished — silence is the one unacceptable ending.
+   commit, and what you actually verified. `ending` says where the item lands, and there are three:
+
+   - **`done`** — closed. Nothing is waiting on anyone.
+   - **`review`** — your part is finished and a person has it now: a pull request not merged yet, a
+     sign-off, a decision. The item moves to **In Review** and keeps your name, so the board shows
+     whose it is and no other agent is offered it. A person closes it; if they ask for changes,
+     claim it again by id.
+   - **`open`** — you finished one half and the item is *not* finished. It goes back to Todo,
+     unassigned, for whoever does the rest.
+
+   **Finished-but-awaiting-review is a completion, not a release and not `open`.** Either of those
+   sends the item back to Todo with nobody on it: the board then says nobody is working on it, and
+   the next agent to call `claim` is handed work you already did. Do not hold the lease while you
+   wait for a reviewer either — a lease says someone is working, and nobody is.
+
+   Leave `ending` out and the gateway decides: `review` when a pull request you cite is still open,
+   `done` otherwise. The reply's `ending` says which, with `endingBecause` when it chose. Use
+   **`release`** with a reason when you are handing work back unfinished — silence is the one
+   unacceptable ending.
 
    **Name the work items you touched.** `Supersedes SYNC-32`, `follow-up captured as SYNC-40`,
    `caused by SYNC-12` — a qualified reference in the outcome becomes a real relation in Plane, so
@@ -342,6 +369,26 @@ work — capture discipline, harness settings, prompt or tooling habits — are 
 filing them turns your own slip into someone else's backlog item. They belong in this skill, in
 `CLAUDE.md` / `AGENTS.md`, or in agent memory. The test: would this task still exist if a human
 were doing the work by hand? If not, it is not a project task.
+
+## Intake: what people outside the team asked for
+
+Plane's intake is where someone who does not work the board submits a request. Until it is
+accepted it is in no list you can read: not `next`, not `find`, not `search`, not Plane's own
+work-item tools. **`intake`** is the only way to see the queue, and `board` reports
+`intakeWaiting` when it is not empty. Look at the start of a session; the person who has waited
+longest is first.
+
+Decide each one with **`triage`**, always with a `reason` the person who asked can read:
+
+- **`accept`** puts it on the backlog as an ordinary item. Pass `priority` and `labels` to groom
+  it in the same call. A request is usually too thin to act on as written: rewrite the description
+  with `plane_issues update` before anyone claims it, or accept it with `needs-refinement` so it
+  stays out of the pool until somebody has. Accepting is not claiming.
+- **`duplicate`** closes it against an item that already exists — `search` first, and pass
+  `duplicateOf`. People ask for things that are already written down.
+- **`snooze`** brings it back on `snoozeUntil`.
+- **`decline`** is a person's call. They are asked, and if they say no nothing changes — snooze
+  it, or accept it with `needs-human`, rather than asking again.
 
 ## The board lags, and that is deliberate
 

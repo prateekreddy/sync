@@ -43,7 +43,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isUuid = (v: unknown): boolean => typeof v === 'string' && UUID.test(v);
 
 /** What a uuid-bearing field points at. */
-type Kind = 'state' | 'label' | 'member' | 'item';
+export type Kind = 'state' | 'label' | 'member' | 'item';
 
 /**
  * The fields worth translating, by both spellings Plane uses.
@@ -237,8 +237,22 @@ export class NameBook {
     // `SYNC-42`, `#42` and `42` are the same item. Agents write all three, and a
     // readable id an agent copied out of a comment is usually the bare number.
     if (kind === 'item' && matches.length === 0) {
-      const digits = /(?:^#?|-)(\d+)$/.exec(wanted)?.[1];
-      if (digits) matches = rows.filter((e) => e.sequence === Number(digits));
+      const m = /^(?:([a-z][a-z0-9_]*)-|#)?(\d+)$/.exec(wanted);
+      if (m) {
+        // A prefix has to be THIS project's. It was ignored, so `OPS-42` handed
+        // to `claim` in project SYNC resolved to SYNC-42 — an unrelated item,
+        // claimed, reparented or linked with nothing to say the id had been
+        // read as something else.
+        const own = rows.find((r) => r.name.includes('-'))?.name.split('-')[0]?.toLowerCase();
+        if (m[1] && own && m[1] !== own) {
+          return {
+            problem:
+              `"${value}" belongs to another project — this one is ${own.toUpperCase()}. ` +
+              `Pass that project's projectId with it, or the item's uuid.`,
+          };
+        }
+        matches = rows.filter((e) => e.sequence === Number(m[2]));
+      }
     }
 
     if (matches.length === 1) return matches[0]!.id;
@@ -365,6 +379,18 @@ export async function resolveIds(
   book: NameBook,
   args: Record<string, unknown>,
   projectId: string | null,
+  /**
+   * Kinds to leave exactly as written.
+   *
+   * The gateway's own tools take LABEL NAMES — `find` matches on them, and
+   * `capture` creates a label that does not exist yet. Translating them here
+   * broke both without an error anywhere near the cause: `find(labels:
+   * "backend")` reached its route as a uuid, matched no name and returned
+   * nothing, and a capture with a new label was refused before the code whose
+   * job is to create it ever ran. The REST routes were unaffected, which is why
+   * every test passed.
+   */
+  leave: ReadonlySet<Kind> = new Set(),
 ): Promise<Record<string, unknown>> {
   const one = async (kind: Kind, project: string | null, key: string, v: unknown) => {
     if (typeof v !== 'string' || isUuid(v) || v.trim() === '') return v;
@@ -383,7 +409,7 @@ export async function resolveIds(
 
     for (const [key, v] of Object.entries(record)) {
       const kind = FIELD_KIND[key];
-      if (kind && depth <= MAX_DEPTH) {
+      if (kind && !leave.has(kind) && depth <= MAX_DEPTH) {
         if (Array.isArray(v)) {
           out[key] = await Promise.all(v.map((item) => one(kind, here, key, item)));
           continue;

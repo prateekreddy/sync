@@ -41,7 +41,14 @@ export interface Evidence {
  * short sha and a false positive there costs nothing; `deadbeef-cafe` does not,
  * which is the trade this makes and is the right way round.
  */
-const COMMIT = /(?<![0-9a-f-])[0-9a-f]{7,40}(?![0-9a-f-])/g;
+//
+// And it must contain a letter. `[0-9a-f]{7,40}` also matches any long number,
+// so "processed 1500000 rows on 20260810" cited two commits; with a token both
+// came back 404 and honest work was labelled evidence-missing. A real sha with
+// no a-f in it is about a one-in-thirty chance at seven characters and
+// vanishing at forty — and the cost of missing one is `unchecked`, where the
+// cost of the false positive was an accusation.
+const COMMIT = /(?<![0-9a-f-])(?=\d*[a-f])[0-9a-f]{7,40}(?![0-9a-f-])/g;
 const URL = /\bhttps?:\/\/[^\s<>"')]+/g;
 /** A path with an extension, optionally with :line — how anyone cites code. */
 const FILE = /\b[\w.-]+(?:\/[\w.-]+)+\.\w{1,10}(?::\d+)?\b/g;

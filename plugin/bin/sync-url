@@ -101,8 +101,28 @@ if [ ! -e "$FILE" ]; then
     die "could not write $FILE"
   echo "wrote $FILE"
 elif command -v jq >/dev/null 2>&1; then
-  jq --arg u "$URL" '.env = (.env // {}) | .env.SYNC_MCP_URL = $u' "$FILE" > "$FILE.tmp" &&
-    mv "$FILE.tmp" "$FILE" || die "could not update $FILE"
+  # Replaced atomically, and the replacement has to BE the file that was there.
+  #
+  # `jq … > "$FILE.tmp" && mv` is atomic but makes a new file: its mode is
+  # whatever the umask gives, so a settings.json somebody had made 0600 -- it can
+  # hold tokens in `env` -- came back 0644; and when settings.json is a symlink
+  # into a dotfiles repo, the rename replaced the link with a regular file and
+  # the repo quietly stopped being what Claude Code reads.
+  #
+  # So: follow the link to the real file, and start the temporary copy with
+  # `cp -p` so it carries the original's mode before jq fills it in.
+  TARGET="$FILE"
+  while [ -L "$TARGET" ]; do
+    link=$(readlink "$TARGET") || die "could not read the link $TARGET"
+    case "$link" in
+      /*) TARGET="$link" ;;
+      *) TARGET="$(dirname "$TARGET")/$link" ;;
+    esac
+  done
+  TMP="$TARGET.sync-url.$$"
+  cp -p "$TARGET" "$TMP" &&
+    jq --arg u "$URL" '.env = (.env // {}) | .env.SYNC_MCP_URL = $u' "$TARGET" > "$TMP" &&
+    mv -f "$TMP" "$TARGET" || { rm -f "$TMP"; die "could not update $FILE"; }
   echo "updated $FILE"
 elif command -v python3 >/dev/null 2>&1; then
   URL="$URL" FILE="$FILE" python3 - <<'PY' || die "could not update $FILE"
@@ -111,6 +131,8 @@ path = os.environ['FILE']
 with open(path) as f:
     conf = json.load(f)
 conf.setdefault('env', {})['SYNC_MCP_URL'] = os.environ['URL']
+# Written in place: that keeps the mode and writes through a symlink, which is
+# what the jq branch above has to work for.
 with open(path, 'w') as f:
     json.dump(conf, f, indent=2)
     f.write('\n')

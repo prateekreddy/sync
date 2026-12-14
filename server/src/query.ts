@@ -10,7 +10,7 @@ import {
 import { blockerPass, BROWSE_BUDGET } from './blockers.js';
 import { retractedIn } from './retraction.js';
 import type { Pool } from './db.js';
-import type { PlaneClient, State, WorkItem } from './plane.js';
+import { isReviewState, type PlaneClient, type State, type WorkItem } from './plane.js';
 import { countOpenChildren, screen } from './readiness.js';
 import { viewContext, type ViewContext } from './view.js';
 
@@ -87,6 +87,8 @@ export interface Resolved {
   matched: number;
   ctx: ViewContext;
   groupOf: Map<string, State['group']>;
+  /** Finished and waiting on a person — in the project's review state. */
+  inReview: (item: WorkItem) => boolean;
   /**
    * Every reason this item is not claimable right now. Empty means claimable.
    * The single definition of readiness — `ready` filters on it, `why` prints it.
@@ -103,6 +105,16 @@ export interface Resolved {
    * bound rather than an answer, and whoever displays it should say so.
    */
   blockersUnchecked: number;
+}
+
+/** Does a lease's holder match what a caller typed for it? */
+export function sameHolder(held: string | undefined, wanted: string): boolean {
+  if (!held) return false;
+  const h = held.toLowerCase();
+  const w = wanted.trim().toLowerCase();
+  if (h === w || h === `agent:${w}`) return true;
+  // The label alone, when the owner was left off.
+  return !w.includes('/') && h.split('/').pop() === w.replace(/^agent:/, '');
 }
 
 const PRIORITY_RANK: Record<Priority, number> = {
@@ -181,6 +193,8 @@ export async function resolve(
   ]);
 
   const groupOf = new Map(states.map((s) => [s.id, s.group]));
+  const reviewStates = new Set(states.filter(isReviewState).map((s) => s.id));
+  const inReview = (item: WorkItem): boolean => reviewStates.has(item.state);
   const openChildren = countOpenChildren(all, groupOf);
   const wanted = (p.capabilities ?? []).map((c) => c.toLowerCase());
 
@@ -188,7 +202,13 @@ export async function resolve(
   // caller on its own — `reasons` below is what anyone gets — so there is no
   // shape of this function that reads like a readiness answer.
   const screened = (item: WorkItem): string[] => {
-    const out = screen(item, groupOf.get(item.state), ctx.labelNames, openChildren.get(item.id) ?? 0);
+    const out = screen(
+      item,
+      groupOf.get(item.state),
+      ctx.labelNames,
+      openChildren.get(item.id) ?? 0,
+      inReview(item),
+    );
 
     // A live lease is not a defect in the item, which is why the gate keeps it
     // separate — but to anyone asking why they cannot have it, it is the answer.
@@ -232,7 +252,10 @@ export async function resolve(
       const held = ctx.leases.get(i.id)?.holder;
       if (p.holder === 'none' && held) return false;
       if (p.holder === 'any' && !held) return false;
-      if (p.holder !== 'none' && p.holder !== 'any' && held !== p.holder) return false;
+      // A bare name is the name people use — `worker-1`, or `dev2/worker-1` —
+      // and the stored form is `agent:dev2/worker-1`. Matching only the stored
+      // form returned nothing for the spelling the tool's own text asks for.
+      if (p.holder !== 'none' && p.holder !== 'any' && !sameHolder(held, p.holder)) return false;
     }
 
     return true;
@@ -292,6 +315,7 @@ export async function resolve(
     matched: matches.length,
     ctx,
     groupOf,
+    inReview,
     reasons,
     blockersUnchecked: pass.unchecked,
   };

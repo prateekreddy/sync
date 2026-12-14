@@ -146,15 +146,15 @@ plugin and no `claim`, check this variable before assuming nobody has signed in.
 | | |
 |---|---|
 | `.mcp.json` | the gateway — coordination tools plus Plane's own surface |
-| `commands/` | `/sync-setup` and `/sync-status` |
+| `commands/` | `/sync-setup`, `/sync-status` and `/sync-standup` |
 | `bin/sync-url` | writes the gateway address into `settings.json`, after checking it answers |
 | `bin/sync-connect` | connects a box that has no browser to sign in with |
 | `monitors/` | keeps your claim alive while you work, and tells you if it is taken away |
 | `hooks/` | harvest the lease credential, report on resume, hand work back on exit, fence `git push` and re-check after it |
 | `skills/` | the working rules |
 
-Two commands, and both exist for the same reason: **they work when the tools do
-not.** Everything else an agent needs is a tool call, so wrapping it in a command
+Three commands, and the first two exist for the same reason: **they work when the
+tools do not.** Everything else an agent needs is a tool call, so wrapping it in a command
 would only add a second way to do the same thing. But a machine with no gateway
 address has no tools at all, and no tool can fix that — which is exactly the state
 a new user is in, and the one failure that does not announce itself.

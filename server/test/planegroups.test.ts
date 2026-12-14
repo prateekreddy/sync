@@ -465,6 +465,7 @@ describe('detaching an item from its parent', () => {
     let token = '';
     return Object.assign(d, {
       rest: {
+        checkWrite: async () => {},
         as: (t: string) => {
           token = t;
           return {

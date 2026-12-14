@@ -120,7 +120,10 @@ case "$CMD" in
     #
     # Said on a box that has never held a claim, and only there. The marker is
     # written by `harvest`, so this stops the moment the first claim succeeds and
-    # a connected machine never sees it twice. That is deliberately not "once per
+    # a connected machine never sees it twice. sync-connect writes it too, once
+    # the gateway has accepted the token it registered: that path sets no
+    # SYNC_MCP_URL at all, and without the marker a box connected that way was
+    # told here that it had no gateway and should do no tracked work. That is deliberately not "once per
     # install": the question is not whether this is a new session, it is whether
     # anything on this machine has ever reached the gateway.
     # One of the three causes can be known for certain rather than guessed at, so
@@ -180,8 +183,11 @@ case "$CMD" in
     if [ -n "$url" ] && [ "$url" != "null" ]; then
       # 0600: possession of this URL is authorisation. Its powers are small --
       # extend this session's leases and report them -- but small is not none.
-      umask 077
-      printf '%s' "$url" > "$WATCH_FILE"
+      # The mode comes from the umask in sync-paths.sh, which also covers the
+      # poll bodies that carry this URL's successors. Through sync_watch_put so
+      # a poller mid-flight on the previous credential cannot overwrite or
+      # delete this one when its answer arrives.
+      sync_watch_put "$WATCH_FILE" "$url"
       # Proof that this machine reached the gateway: a watch URL only exists
       # because a claim was authenticated and granted. It retires the "you may
       # not be connected" notice in preflight, and it is written here rather than
@@ -219,8 +225,11 @@ case "$CMD" in
     # which is exactly why the gateway's timeout has to be the real guarantee --
     # this only makes the common case fast.
     [ -r "$WATCH_FILE" ] || exit 0
-    curl -fsS -m 10 -X DELETE "$(cat "$WATCH_FILE")" >/dev/null 2>&1 || true
-    rm -f "$WATCH_FILE"
+    url=$(cat "$WATCH_FILE" 2>/dev/null || true)
+    [ -n "$url" ] || exit 0
+    curl -fsS -m 10 -X DELETE "$url" >/dev/null 2>&1 || true
+    # Only the credential that was just handed back, not one written since.
+    sync_watch_drop "$WATCH_FILE" "$url"
     ;;
 
   fence)

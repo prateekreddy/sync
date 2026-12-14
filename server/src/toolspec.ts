@@ -368,7 +368,24 @@ export const CompleteBody = Held.extend({
         'back as unlinked so you can promote them here if you meant them. A ref naming nothing ' +
         'in this project is reported back too, not dropped.',
     ),
-  close: z.boolean().default(true),
+  ending: z
+    .enum(['done', 'review', 'open'])
+    .optional()
+    .describe(
+      'Where the item lands. "done": closed, nothing is waiting on anyone. "review": your part ' +
+        'is finished and a person has it now — an open pull request, a sign-off, a decision. The ' +
+        'item moves to In Review and keeps your name, so the board shows whose it is and no ' +
+        'other agent is offered it; a person closes it, or sends it back and you claim it again ' +
+        'by id. "open": you finished one half and the item is NOT finished — it returns to the ' +
+        'pool, unassigned, for someone else. Never use "open" for work that is waiting on ' +
+        'review: it reads as unstarted and the next agent will redo it. Omit this and the ' +
+        'gateway decides: review when a pull request you cited is still open, done otherwise. ' +
+        'The reply says which it chose.',
+    ),
+  // Superseded by `ending`, and kept so a caller that learned the old shape still
+  // works. Optional rather than defaulted, so "said nothing" and "said true" are
+  // not the same value — see ending.ts.
+  close: z.boolean().optional().describe('Deprecated: use `ending`. false means "open".'),
 });
 
 export const LinkBody = z.object({
@@ -426,6 +443,64 @@ export const ConstrainBody = z.object({
       body: noDebris(z.string().min(1)),
     })
     .optional(),
+});
+
+/**
+ * An entry in the agents' notes block at the foot of a description.
+ *
+ * The only way an agent edits a description in a project kept by hand, and
+ * usable anywhere. See notes.ts.
+ */
+export const NotesBody = z.object({
+  projectId: uuid,
+  workItemId: uuid,
+  text: noDebris(z.string().min(1).max(4000)).describe(
+    'What to leave on the item for the next reader: what you found, what you changed, what is ' +
+      'left. Plain text; blank lines separate paragraphs.',
+  ),
+  replace: z
+    .boolean()
+    .optional()
+    .describe('Rewrite the whole notes block instead of adding an entry. Use only to correct it.'),
+});
+
+export const IntakeQuery = z.object({
+  projectId: uuid,
+});
+
+export const TriageBody = z.object({
+  projectId: uuid,
+  workItemId: uuid.describe('From intake. Only an item waiting in intake can be triaged.'),
+  decision: z
+    .enum(['accept', 'decline', 'duplicate', 'snooze'])
+    .describe(
+      'accept: it becomes an ordinary backlog item. duplicate: it repeats an item that already ' +
+        'exists — search first, and pass duplicateOf. snooze: not now — pass snoozeUntil. ' +
+        'decline: it will not be done; a person is asked before this lands.',
+    ),
+  // Required and not defaulted, for the reason `unlink` requires one: this is
+  // the only thing the person who submitted the request will read.
+  reason: noDebris(z.string().min(3).max(1000)).describe(
+    'Why, in words the person who asked can read — it is written on the item.',
+  ),
+  duplicateOf: uuid.optional().describe('With duplicate: the existing work item this repeats.'),
+  snoozeUntil: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}/, 'a date, YYYY-MM-DD')
+    .optional()
+    .describe('With snooze: when it should come back, YYYY-MM-DD.'),
+  priority: z.enum(['urgent', 'high', 'medium', 'low', 'none']).optional().describe('With accept.'),
+  labels: z
+    .array(z.string())
+    .optional()
+    .describe(
+      'With accept: label names to put on it. needs-refinement keeps a thin request out of the ' +
+        'pool until somebody has written it up; needs-human sends it to a person.',
+    ),
+  approvedBy: z
+    .string()
+    .optional()
+    .describe('Filled in by the server after a person answers. Anything you send here is discarded.'),
 });
 
 export const HeldQuery = z.object({});
@@ -656,8 +731,9 @@ export const NATIVE_TOOLS: NativeTool[] = [
     description:
       'Hand an item back to the pool without finishing it. Prefer this over going silent: it ' +
       'returns the work immediately instead of after the lease expires, and records why. ' +
-      'The item goes back to the state and assignees it had before you claimed it, so a name ' +
-      'somebody had put on it survives your lease rather than being cleared by it.',
+      'The item goes back to Todo with the assignees it had before you claimed it, so a name ' +
+      'somebody had put on it survives your lease rather than being cleared by it. This is for ' +
+      'work you did NOT finish: finished work waiting on review is complete with ending: "review".',
     schema: ReleaseBody,
     method: 'POST',
     request: (a) => ({ path: '/v1/release', body: a }),
@@ -667,7 +743,10 @@ export const NATIVE_TOOLS: NativeTool[] = [
     title: 'Finish work',
     description:
       'Report an item finished, record the outcome in Plane, and end the lease. Put the evidence ' +
-      'in outcome — a PR link, a commit, what you verified.',
+      'in outcome — a PR link, a commit, what you verified. If your work is finished but waiting ' +
+      'on a person — a pull request not merged yet, a sign-off — that is still a completion: ' +
+      'call this with ending: "review" rather than holding the lease or releasing the item. ' +
+      'It then sits In Review under your name instead of going back to Todo with nobody on it.',
     schema: CompleteBody,
     method: 'POST',
     request: (a) => ({ path: '/v1/complete', body: a }),
@@ -724,6 +803,49 @@ export const NATIVE_TOOLS: NativeTool[] = [
     request: (a) => ({ path: '/v1/unlink', body: a }),
   },
   {
+    name: 'notes',
+    title: 'Leave notes on an item',
+    description:
+      'Add an entry to the "Agent notes" block at the foot of a work item\'s description, ' +
+      'creating the block if there is none. Everything above the block is left exactly as it ' +
+      'was. This is the way to record what you found or changed in a project kept by hand, ' +
+      'where you may comment, change state and keep notes — but not create items, edit the ' +
+      'description itself, label, relate or assign. Each entry is signed and dated for you.',
+    schema: NotesBody,
+    method: 'POST',
+    request: (a) => ({ path: '/v1/notes', body: a }),
+  },
+  {
+    name: 'intake',
+    title: 'What have people outside the team asked for?',
+    description:
+      'List the requests waiting in this project\'s intake — what people who do not work the ' +
+      'board have submitted and nobody has answered yet. These are invisible to every other ' +
+      'tool: Plane keeps a submission out of the work-item list, out of search and out of next ' +
+      'until somebody accepts it, so nothing here is ever offered to you as work. Look when you ' +
+      'start a session and when board reports intakeWaiting, oldest first. Read-only; decide ' +
+      'each one with triage.',
+    schema: IntakeQuery,
+    method: 'GET',
+    request: (a) => ({ path: q('/v1/intake', a) }),
+  },
+  {
+    name: 'triage',
+    title: 'Answer a request from intake',
+    description:
+      'Decide one request waiting in intake. accept puts it on the backlog as an ordinary item ' +
+      '— pass priority and labels to groom it in the same call, and rewrite the description ' +
+      'afterwards if the request is too thin for another agent to act on. duplicate closes it ' +
+      'against an item that already exists; search before accepting, because people ask for ' +
+      'things that are already written down. snooze brings it back on a date. decline is a ' +
+      'person\'s call: they are asked, and if they say no nothing changes. Always give a reason ' +
+      'the person who asked can read. Accepting is not claiming — the item still goes through ' +
+      'the ordinary gate, and you claim it like any other.',
+    schema: TriageBody,
+    method: 'POST',
+    request: (a) => ({ path: '/v1/triage', body: a }),
+  },
+  {
     name: 'held',
     title: 'What am I holding?',
     description:
@@ -742,4 +864,4 @@ export const NATIVE_TOOLS: NativeTool[] = [
 ];
 
 /** Args that should default to the agent's configured project when omitted. */
-export const PROJECT_DEFAULTED = new Set(['capture', 'next', 'claim', 'link']);
+export const PROJECT_DEFAULTED = new Set(['capture', 'next', 'claim', 'link', 'notes']);

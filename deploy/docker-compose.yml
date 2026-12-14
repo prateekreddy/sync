@@ -76,7 +76,12 @@ x-proxy-env: &proxy-env
   BUCKET_NAME: ${AWS_S3_BUCKET_NAME:-uploads}
   SITE_ADDRESS: ${SITE_ADDRESS:-:80}
   # Which upstream hops Plane's proxy believes X-Forwarded-For from (v1.4+).
-  # Upstream's default trusts everyone; .env narrows it to the docker network.
+  # The fallback here is upstream's, and it trusts everyone: any client can then
+  # name its own address and walk past the per-IP sign-in throttle. gen-env.sh
+  # writes a narrower value for the mode it is run in -- nobody when this proxy
+  # is the edge, the private ranges when another proxy on this host is in front.
+  # An .env written before it did so has no such line and still gets the
+  # fallback; see "Backup and upgrade" in README.md.
   TRUSTED_PROXIES: ${TRUSTED_PROXIES:-0.0.0.0/0}
 
 x-mq-env: &mq-env
@@ -119,13 +124,17 @@ x-app-env: &app-env
   MINIO_ENDPOINT_SSL: ${MINIO_ENDPOINT_SSL:-0}
   LIVE_SERVER_SECRET_KEY: ${LIVE_SERVER_SECRET_KEY}
   WEBHOOK_ALLOWED_IPS: ${WEBHOOK_ALLOWED_IPS:-}
-  # The gateway is an allowed webhook target so Plane can call back into it.
+  # Nothing uses this today. The gateway has no webhook route -- it never needs
+  # Plane to call it, because it reads Plane on a timer and `complete` is its own
+  # notification. Plane's SSRF guard refuses webhooks to private addresses unless
+  # the host is listed here, so the default keeps the one internal name a future
+  # receiver would have. Add your own hosts if you point Plane webhooks at them.
   WEBHOOK_ALLOWED_HOSTS: ${WEBHOOK_ALLOWED_HOSTS:-gateway}
 
 services:
   web:
     <<: *plane-svc
-    image: makeplane/plane-frontend:${APP_RELEASE:-v1.5.0}
+    image: makeplane/plane-frontend:${APP_RELEASE:-v1.5.1}
     restart: unless-stopped
     deploy:
       replicas: ${WEB_REPLICAS:-1}
@@ -133,7 +142,7 @@ services:
 
   space:
     <<: *plane-svc
-    image: makeplane/plane-space:${APP_RELEASE:-v1.5.0}
+    image: makeplane/plane-space:${APP_RELEASE:-v1.5.1}
     restart: unless-stopped
     deploy:
       replicas: ${SPACE_REPLICAS:-1}
@@ -141,7 +150,7 @@ services:
 
   admin:
     <<: *plane-svc
-    image: makeplane/plane-admin:${APP_RELEASE:-v1.5.0}
+    image: makeplane/plane-admin:${APP_RELEASE:-v1.5.1}
     restart: unless-stopped
     deploy:
       replicas: ${ADMIN_REPLICAS:-1}
@@ -150,7 +159,7 @@ services:
   live:
     <<: *plane-svc
     stop_grace_period: 30s
-    image: makeplane/plane-live:${APP_RELEASE:-v1.5.0}
+    image: makeplane/plane-live:${APP_RELEASE:-v1.5.1}
     restart: unless-stopped
     environment:
       <<: [*live-env, *redis-env]
@@ -160,7 +169,7 @@ services:
 
   api:
     <<: *plane-svc
-    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.0}
+    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.1}
     restart: unless-stopped
     command: ./bin/docker-entrypoint-api.sh
     deploy:
@@ -179,7 +188,7 @@ services:
 
   worker:
     <<: *plane-svc
-    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.0}
+    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.1}
     restart: unless-stopped
     command: ./bin/docker-entrypoint-worker.sh
     deploy:
@@ -192,7 +201,7 @@ services:
 
   beat-worker:
     <<: *plane-svc
-    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.0}
+    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.1}
     restart: unless-stopped
     command: ./bin/docker-entrypoint-beat.sh
     deploy:
@@ -205,7 +214,7 @@ services:
 
   migrator:
     <<: *plane-svc
-    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.0}
+    image: makeplane/plane-backend:${APP_RELEASE:-v1.5.1}
     restart: on-failure
     command: ./bin/docker-entrypoint-migrator.sh
     volumes:
@@ -268,7 +277,7 @@ services:
 
   proxy:
     <<: *plane-svc
-    image: makeplane/plane-proxy:${APP_RELEASE:-v1.5.0}
+    image: makeplane/plane-proxy:${APP_RELEASE:-v1.5.1}
     restart: unless-stopped
     environment:
       <<: *proxy-env

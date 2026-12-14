@@ -28,7 +28,8 @@ set -uo pipefail
 # exactly two things -- extend this session's leases and report their state. It
 # cannot claim, complete, capture, or read a work item. That is why a generous
 # lifetime is safe, and why this file only needs to be user-readable rather than
-# guarded like a password.
+# guarded like a password. User-readable ONLY, though: sync-paths.sh sets the
+# umask for everything written to the state directory, poll bodies included.
 # shellcheck source=./sync-paths.sh
 SYNC_BIN="$(dirname "$0")"
 . "$SYNC_BIN/sync-paths.sh"
@@ -196,7 +197,12 @@ while true; do
     # gateway records it against the agent and warns on a claim when it has not
     # been heard from; the fence and the resume report poll the same endpoint and
     # must not be mistaken for it.
-    code=$(sync_poll "$WATCH_FILE" "$tmp" "sync-monitor")
+    #
+    # Handed the URL read above, and every removal below names it too: a verdict
+    # is about the credential that was asked about. A claim can land while this
+    # poll is in flight, and `rm -f` on the file then deleted the credential that
+    # claim had just written -- leaving a brand-new lease unwatched, silently.
+    code=$(sync_poll "$WATCH_FILE" "$tmp" "sync-monitor" "$url")
     body=$(cat "$tmp" 2>/dev/null); rm -f "$tmp"
 
     if [ "$code" = "410" ]; then
@@ -211,7 +217,7 @@ while true; do
       # returning from a weekend was told its work had been taken; that case has
       # its own status below, so this branch can say plainly what it means.
       echo "sync: your claim is no longer yours -- another session took it, or the lease was revoked. Do not continue on it: discard that work, and call 'held' to see where you stand."
-      rm -f "$WATCH_FILE"
+      sync_watch_drop "$WATCH_FILE" "$url"
       # NOT a reason to back off, and this used to set the maximum.
       #
       # Backoff exists for one thing: a gateway that is down must not be polled
@@ -238,7 +244,7 @@ while true; do
       # Same handling otherwise: say it once, drop the dead credential, and do
       # not back off, because with no file there is nothing left to poll.
       echo "sync: this session's credential expired while you were away, so your claim is no longer being kept alive. Nobody has taken your work -- call 'held' to see where you stand, and re-claim the item if it is still free."
-      rm -f "$WATCH_FILE"
+      sync_watch_drop "$WATCH_FILE" "$url"
       BACKOFF=0
     elif [ "$code" = "200" ]; then
       BACKOFF=0
@@ -256,7 +262,9 @@ while true; do
       # that the loop picks up with no restart. With no file this pass costs
       # nothing, which is what makes staying alive free.
       if [ "$(printf '%s' "$body" | "$SYNC_BIN/sync-json" retired)" = "true" ]; then
-        rm -f "$WATCH_FILE"
+        # `retired` carries no successor, so the file still holds what was
+        # polled unless a new claim has replaced it -- which must survive.
+        sync_watch_drop "$WATCH_FILE" "$url"
       else
         # Anything the human or agent needs to know arrives as a line on stdout,
         # which Claude Code delivers into the session as a notification. The

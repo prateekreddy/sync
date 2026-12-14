@@ -85,14 +85,28 @@ export async function visibleProjects(
   workspaceSlug: string,
   planeToken: string,
 ): Promise<VisibleProject[]> {
-  const body = await planeGet<
-    { results?: VisibleProject[] } | VisibleProject[]
-  >(
-    `${baseUrl.replace(/\/$/, '')}/api/v1/workspaces/${workspaceSlug}/projects/?per_page=100`,
-    planeToken,
-    'list your projects',
-  );
-  const rows = Array.isArray(body) ? body : (body.results ?? []);
+  // Every page. One page of a hundred meant a member of the hundred-and-first
+  // project was told they could not see it.
+  const rows: VisibleProject[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    const body = await planeGet<
+      | { results?: VisibleProject[]; next_page_results?: boolean; next_cursor?: string }
+      | VisibleProject[]
+    >(
+      `${baseUrl.replace(/\/$/, '')}/api/v1/workspaces/${workspaceSlug}/projects/?per_page=100` +
+        (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''),
+      planeToken,
+      'list your projects',
+    );
+    if (Array.isArray(body)) {
+      rows.push(...body);
+      break;
+    }
+    rows.push(...(body.results ?? []));
+    if (!body.next_page_results || !body.next_cursor) break;
+    cursor = body.next_cursor;
+  }
   return rows.map((r) => ({ id: r.id, name: r.name }));
 }
 

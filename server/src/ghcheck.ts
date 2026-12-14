@@ -44,8 +44,13 @@ export interface GitHubConfig {
   apiBase: string;
 }
 
-const PR_URL = /^https?:\/\/(?:www\.)?github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)/i;
-const COMMIT_URL = /^https?:\/\/(?:www\.)?github\.com\/([^/\s]+)\/([^/\s]+)\/commit\/([0-9a-f]{7,40})/i;
+// Owner and repository are names, not anything-but-a-slash. With the looser
+// class `github.com/torvalds/linux?/pull/999999` parsed as repository `linux?`,
+// the request became `GET /repos/torvalds/linux?/pulls/…` — which is the
+// repository itself, a 200 with no `merged` and no `state`, read as an open pull
+// request. Any made-up number in any real repository passed as evidence.
+const PR_URL = /^https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/i;
+const COMMIT_URL = /^https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/commit\/([0-9a-f]{7,40})/i;
 
 /**
  * One request, with a short deadline.
@@ -209,7 +214,19 @@ export async function checkEvidence(
       detail: 'evidence checking is not configured on this gateway',
     }));
   }
-  return Promise.all(evidence.slice(0, MAX_CHECKS).map((e) => checkOne(cfg, e)));
+  // URLs first: a pull request link is the strongest thing a completion can
+  // cite, and it must not be the one that falls off the end behind eight stray
+  // hex words. What does fall off is reported `unchecked`, not dropped — a
+  // citation that silently vanished from the answer reads as one never made.
+  const ordered = [...evidence].sort((a, b) => Number(b.kind === 'url') - Number(a.kind === 'url'));
+  const checked = await Promise.all(ordered.slice(0, MAX_CHECKS).map((e) => checkOne(cfg, e)));
+  const skipped = ordered.slice(MAX_CHECKS).map((e) => ({
+    kind: e.kind,
+    value: e.value,
+    status: 'unchecked' as const,
+    detail: `not checked — only the first ${MAX_CHECKS} citations are`,
+  }));
+  return [...checked, ...skipped];
 }
 
 /**

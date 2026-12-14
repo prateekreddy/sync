@@ -1,6 +1,6 @@
 ---
 description: Is sync connected, which gateway, and what am I holding?
-allowed-tools: ["Bash", "mcp__plugin_sync_sync__held", "mcp__plugin_sync_sync__board"]
+allowed-tools: ["Bash", "mcp__plugin_sync_sync__held", "mcp__plugin_sync_sync__board", "mcp__sync__held", "mcp__sync__board"]
 ---
 
 # Is sync actually working?
@@ -10,18 +10,34 @@ each step is only meaningful if the one before it passed.
 
 ## 1. Is there an address at all?
 
+There are two ways to be connected, and they keep the address in different
+places. Check both before concluding there is none:
+
 ```bash
 echo "SYNC_MCP_URL=${SYNC_MCP_URL:-<unset>}"
+claude mcp list 2>/dev/null | grep -E '^sync:' || echo "no server named sync"
 ```
 
-Unset is the whole answer — nothing else can work, and no tool call will explain
-it, because with no server there are no tools to refuse you. Say so and offer
-`/sync-setup`. Do not continue to step 2.
+- **`SYNC_MCP_URL` set** — the plugin's own server, signed in through a browser.
+  Its tools are named `mcp__plugin_sync_sync__*`.
+- **a server named `sync`** — registered by `sync-connect` with a token, on a box
+  with no browser. That path never sets `SYNC_MCP_URL`, so the variable being
+  unset means nothing here. Its tools are named `mcp__sync__*`.
+
+Either is an address. Use whichever you found as the gateway URL in step 2 — for
+the second, it is the URL on that line.
+
+**Neither** is the whole answer — nothing else can work, and no tool call will
+explain it, because with no server there are no tools to refuse you. Say so and
+offer `/sync-setup`, or `sync-connect` on a box with no browser. Do not continue
+to step 2.
 
 ## 2. Does that gateway answer?
 
+With the address from step 1, minus its trailing `/mcp`:
+
 ```bash
-curl -sS -m 20 "${SYNC_MCP_URL%/mcp}/healthz"
+curl -sS -m 20 "<gateway-url>/healthz"
 ```
 
 Report:
@@ -36,7 +52,8 @@ Report:
 
 ## 3. Do I have the tools?
 
-Check whether `held` is callable. This is the distinction that matters most and
+Check whether `held` is callable, under either name — `mcp__plugin_sync_sync__held`
+or `mcp__sync__held`, per step 1. This is the distinction that matters most and
 the one people get wrong:
 
 - **tools present** — signed in, everything works.

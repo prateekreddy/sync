@@ -1,12 +1,14 @@
 import type { Pool } from './db.js';
 import type { Actor } from './auth.js';
 import { nameOf, principalPlaneUser } from './assignment.js';
+import type { Ending } from './ending.js';
 import { GatewayError } from './errors.js';
 import { UNVERIFIED_LABEL } from './evidence.js';
 import { resolveLabels } from './labels.js';
 import { log } from './log.js';
 import type { PlaneClient } from './plane.js';
-import { rollUp } from './rollup.js';
+import { liveHolders } from './lease.js';
+import { rollUp, type HeldCheck } from './rollup.js';
 import { serial } from './serial.js';
 
 /**
@@ -50,7 +52,9 @@ export type MirrorIntent =
       kind: 'complete';
       projectId: string;
       outcome: string;
-      close: boolean;
+      /** Rows queued before `ending` existed carry only this. */
+      close?: boolean;
+      ending?: Ending;
       labels?: string[];
       actor: PortableActor;
     }
@@ -85,6 +89,12 @@ export interface PortableActor {
   principal: string;
   planeUserId: string | null;
 }
+
+/** What is held right now, for the rollup's "never close a held container" rule. */
+export const heldIn =
+  (pool: Pool): HeldCheck =>
+  async () =>
+    new Set((await liveHolders(pool)).keys());
 
 const portable = (a: Actor): PortableActor => ({
   holder: a.holder,
@@ -269,7 +279,13 @@ export async function mirrorClaim(
       // Marked only after Plane accepted the write. This flag is also what tells
       // the assignment gate that the name now on the item is ours rather than a
       // person's — see assignment.ts.
-      await pool.query('update lease set mirrored = true where work_item_id = $1', [args.workItemId]);
+      // And WHO it was assigned to, which on a takeover is the approver rather
+      // than the agent. Everything that later asks "is the name on this item
+      // ours?" reads this instead of assuming the holder — see migration 016.
+      await pool.query('update lease set mirrored = true, assigned_to = $2 where work_item_id = $1', [
+        args.workItemId,
+        assignee ?? null,
+      ]);
       await plane.comment(
         args.projectId,
         args.workItemId,
@@ -293,7 +309,7 @@ export async function mirrorClaim(
     // Deliberately not awaited: `claim` waits for this whole function, and an
     // item having a parent is not a reason for the agent that claimed it to wait
     // longer. The rollup is best-effort by design and says so in rollup.ts.
-    void rollUp(plane, args.projectId, args.workItemId).catch(() => {});
+    void rollUp(plane, args.projectId, args.workItemId, heldIn(pool)).catch(() => {});
   }, pool);
 }
 
@@ -305,7 +321,8 @@ export async function mirrorComplete(
     workItemId: string;
     actor: Actor;
     outcome: string;
-    close: boolean;
+    /** Where the item lands. See ending.ts. */
+    ending: Ending;
     /**
      * Labels to add to the item, by name.
      *
@@ -326,7 +343,7 @@ export async function mirrorComplete(
       kind: 'complete',
       projectId: args.projectId,
       outcome: args.outcome,
-      close: args.close,
+      ending: args.ending,
       ...(args.labels?.length ? { labels: args.labels } : {}),
       actor: portable(args.actor),
     });
@@ -349,39 +366,59 @@ export async function mirrorComplete(
       // and an open item must not keep a name it did not start with. An item that
       // stays open goes back to the assignees it had before the claim, exactly as
       // `mirrorReturn` does — same reason, same rule.
-      const done = args.close ? await plane.stateByGroup(args.projectId, 'completed') : undefined;
+      const done =
+        args.ending === 'done' ? await plane.stateByGroup(args.projectId, 'completed') : undefined;
 
-      // A completion that does not close puts the item back in the pool, state
+      // Finished, and waiting on a person. The item moves to the review state and
+      // KEEPS the name the claim put on it — the one ending where an assignee on
+      // an open item is right, because here it means "this is whose it is" and
+      // not "somebody is on this". Nothing else needs it withheld: the review
+      // state is in the `started` group, which `screen()` never offers.
+      //
+      // Without a review state — none exists and Plane would not let us make
+      // one — the item is left exactly where the claim put it, in progress under
+      // its author. Less precise than a review column and still true, where Todo
+      // with nobody on it was neither.
+      const review = args.ending === 'review' ? await plane.reviewState(args.projectId) : undefined;
+
+      // A completion that leaves the item open puts it back in the pool, state
       // and all — the same ending an expired lease gives it.
       //
       // It used to end the lease and leave the state where `claim` advanced it,
       // so the item read "In Progress" with nobody holding it. The two ways a
       // lease can end disagreed, and in the wrong direction: timing out silently
       // left a cleaner board than finishing deliberately with an outcome
-      // recorded. `board`'s per-module counts come from the lease table and
-      // stayed right, so the two halves of one board contradicted each other
-      // (PLANE-2, observed on SLATE-19).
+      // recorded (PLANE-2, observed on SLATE-19).
       //
-      // Only when close was explicitly false. A caller that asked to close and
+      // Only when that was the ending asked for. A caller that asked to close and
       // found no completed state has a project-configuration problem, and
       // un-starting work somebody just reported finished would be a worse answer
-      // than leaving it where it is. The outcome comment records the completion
-      // either way, so nothing about it is lost by moving the state.
+      // than leaving it where it is.
       const reopened =
-        args.close === false ? await plane.stateByGroup(args.projectId, 'unstarted') : undefined;
+        args.ending === 'open' ? await plane.stateByGroup(args.projectId, 'unstarted') : undefined;
 
-      await plane.updateWorkItem(args.projectId, args.workItemId, {
-        ...(done
-          ? { state: done.id }
-          : {
-              ...(reopened ? { state: reopened.id } : {}),
-              assignees: await priorAssignees(pool, args.workItemId),
-            }),
-      });
+      if (args.ending === 'review') {
+        if (review) await plane.updateWorkItem(args.projectId, args.workItemId, { state: review.id });
+      } else {
+        await plane.updateWorkItem(args.projectId, args.workItemId, {
+          ...(done
+            ? { state: done.id }
+            : {
+                ...(reopened ? { state: reopened.id } : {}),
+                assignees: await priorAssignees(pool, args.workItemId),
+              }),
+        });
+      }
       await plane.comment(
         args.projectId,
         args.workItemId,
-        await actorNote(plane, args.actor, args.outcome),
+        (await actorNote(plane, args.actor, args.outcome)) +
+          // On the item, because the reviewer is reading Plane and not the
+          // conversation this was agreed in.
+          (args.ending === 'review'
+            ? '<p><em>Finished and waiting for review. Close it when it is accepted; to send it ' +
+              'back, say what is needed in a comment and whoever picks it up will claim it again.</em></p>'
+            : ''),
       );
 
       // Labelled rather than refused: the completion is real, it simply falls
@@ -410,7 +447,7 @@ export async function mirrorComplete(
       // open changed no state a container could be derived from, so nudging
       // would be a project listing spent to decide nothing. The claim path has
       // no such test because a claim always moves the item to `started`.
-      if (args.close) void rollUp(plane, args.projectId, args.workItemId).catch(() => {});
+      if (args.ending === 'done') void rollUp(plane, args.projectId, args.workItemId, heldIn(pool)).catch(() => {});
     } catch (err) {
       // Deliberately not rethrown and deliberately not cleared: the debt stays on
       // the row and the drain will try again. Before this, the warning below was

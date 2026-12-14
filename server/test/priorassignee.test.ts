@@ -219,7 +219,7 @@ describe('releasing an item puts it back as it was found', () => {
       workItemId: id,
       actor,
       outcome: 'my half is done, the rest is not',
-      close: false,
+      ending: 'open',
     });
 
     expect(lastWrite(id)['state']).toBe('todo');
@@ -242,7 +242,7 @@ describe('releasing an item puts it back as it was found', () => {
       workItemId: id,
       actor,
       outcome: 'done',
-      close: true,
+      ending: 'done',
     });
 
     expect(lastWrite(id)).not.toHaveProperty('state');
@@ -261,7 +261,7 @@ describe('releasing an item puts it back as it was found', () => {
       workItemId: id,
       actor,
       outcome: 'partly done',
-      close: false,
+      ending: 'open',
     });
 
     expect(lastWrite(id)['assignees']).toEqual([DANA]);

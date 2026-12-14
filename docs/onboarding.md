@@ -275,7 +275,7 @@ after the decision it was meant to change.
 ## Add the skill for everything else
 
 The rules are three lines because they have to be. What they leave out is the rest
-of the surface: sixty-two tools, and which one answers which question. That does
+of the surface: twenty-nine tools, and which one answers which question. That does
 belong in a skill — it is reference, wanted occasionally, and far too long to sit
 in context for every request.
 
@@ -347,7 +347,21 @@ it non-interactively did not take effect in testing, so use `--scope local` or
 `bin/onboard.sh --client codex` prints the config rather than editing your TOML.
 
 Codex's HTTP MCP support is untested here. The script prints the HTTP form first;
-if your build rejects it, use the stdio bridge in `mcp/`, which is tested.
+if your build rejects it, use the stdio bridge in `mcp/`. That needs a clone of
+this repository — the bridge is not shipped in the plugin — and the script prints
+the path when it is run from one.
+
+The bridge is not covered by the test suite. `mcp/test/smoke.mjs` drives it over
+real stdio against a running gateway, and is run by hand:
+
+```bash
+cd mcp && npm ci && npm run build
+SYNC_GATEWAY_URL=… SYNC_AGENT_TOKEN=… SYNC_PROJECT_ID=… node test/smoke.mjs
+```
+
+It also serves the tools and nothing else. The plugin's monitor is what keeps a
+claim alive, and a client on the bridge has no monitor: extend the lease yourself
+with `POST /v1/heartbeat`, or it lapses on its timer while you work.
 
 ## Verifying it worked
 

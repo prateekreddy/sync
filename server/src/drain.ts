@@ -143,7 +143,8 @@ async function replay(
     workItemId,
     actor: rehydrate(intent.actor),
     outcome: intent.outcome,
-    close: intent.close,
+    // Rows queued before `ending` existed carry only the boolean it replaced.
+    ending: intent.ending ?? (intent.close === false ? 'open' : 'done'),
     ...(intent.labels?.length ? { labels: intent.labels } : {}),
   });
 }

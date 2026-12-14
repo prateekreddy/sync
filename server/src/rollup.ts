@@ -24,6 +24,22 @@ import { serial } from './serial.js';
 
 type Group = State['group'];
 
+/**
+ * Which items somebody holds right now, asked only when a container is about to
+ * be closed.
+ *
+ * A container that is HELD is never closed from here. Its holder will complete
+ * it, and closing it under them was read back by revoke.ts — whose definition of
+ * a human takeback includes "moved to a finished state while held" — as a person
+ * having closed the item: an agent that claimed a parent, decomposed it and
+ * finished the last child had its lease revoked thirty seconds later with "stop
+ * working it and do not submit results", by the gateway's own derived write.
+ *
+ * A thunk so the common case, which closes nothing, never asks.
+ */
+export type HeldCheck = () => Promise<ReadonlySet<string>>;
+const NOT_HELD: HeldCheck = async () => new Set();
+
 const DONE = new Set<Group>(['completed', 'cancelled']);
 
 /**
@@ -52,7 +68,13 @@ export function rolledGroup(current: Group | undefined, children: Group[]): Grou
   // Any child underway means the container is underway. Deliberately one-way:
   // a child released back to the pool does not un-start its parent, because the
   // work on it has in fact begun.
-  if (children.some((g) => g === 'started')) return current === 'started' ? null : 'started';
+  //
+  // Some finished and some not yet begun is underway too. It read as nothing at
+  // all, so a container three-quarters done sat in Backlog until somebody
+  // happened to be holding a child.
+  if (children.some((g) => g === 'started') || children.some((g) => DONE.has(g))) {
+    return current === 'started' ? null : 'started';
+  }
 
   return null;
 }
@@ -79,6 +101,7 @@ export async function rollUpProject(
   projectId: string,
   items: WorkItem[],
   states: State[],
+  held: HeldCheck = NOT_HELD,
 ): Promise<{ changed: number; failed: number }> {
   const groupOfState = new Map(states.map((s) => [s.id, s.group]));
   const byId = new Map(items.map((i) => [i.id, i]));
@@ -119,6 +142,7 @@ export async function rollUpProject(
       kids.map((k) => group.get(k.id)).filter((g): g is Group => g !== undefined),
     );
     if (!want) continue;
+    if (DONE.has(want) && (await held()).has(container.id)) continue;
     const target = await plane.stateByGroup(projectId, want);
     if (!target) continue;
     try {
@@ -159,6 +183,7 @@ export async function rollUp(
   plane: PlaneClient,
   projectId: string,
   childId: string,
+  held: HeldCheck = NOT_HELD,
 ): Promise<void> {
   const child = await plane.getWorkItem(projectId, childId).catch(() => null);
   if (!child?.parent) return;
@@ -201,6 +226,8 @@ export async function rollUp(
       group.get(cursor),
       kids.map((k) => group.get(k.id)).filter((g): g is Group => g !== undefined),
     );
+
+    if (want && DONE.has(want) && (await held()).has(cursor)) return;
 
     if (want) {
       const target = await plane.stateByGroup(projectId, want);

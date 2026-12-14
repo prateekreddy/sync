@@ -70,7 +70,12 @@ if command -v jq >/dev/null 2>&1; then
     # so a genuinely empty array still reports 0 rather than nothing.
     jq -r "try (.${expr} | if type == \"array\" then length else empty end)" 2>/dev/null
   else
-    jq -r "try (.${expr}) // empty" 2>/dev/null
+    # Absent and null print nothing; `false` prints `false`. This was `// empty`,
+    # which fires on false as well as null -- so a boolean read back as "true" or
+    # as nothing, and the same field was `false` under node and `False` under
+    # python. Callers compare against the literal "true"; all three backends
+    # print JSON's own spelling so that comparison means one thing everywhere.
+    jq -r "try (.${expr}) | select(. != null)" 2>/dev/null
   fi
 elif command -v node >/dev/null 2>&1; then
   node -e '
@@ -104,6 +109,12 @@ try:
     if sys.argv[2]:
         if isinstance(v, list):
             sys.stdout.write(str(len(v)))
+    elif isinstance(v, bool):
+        # The JSON spelling, not the Python one. str(True) is "True", which no
+        # `= "true"` in a caller matches -- so on a python3-only box the push
+        # fence never denied on `stale` and the monitor never honoured `retired`,
+        # silently. (No apostrophes in here: this is inside a quoted sh string.)
+        sys.stdout.write("true" if v else "false")
     elif v is not None:
         sys.stdout.write(str(v))
 except Exception:

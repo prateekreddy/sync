@@ -6,9 +6,11 @@
  *                               [--capabilities backend,tests] [--plane-user <uuid>]
  *   node dist/cli.js revoke-token --name sync-worker-3
  *   node dist/cli.js list-tokens
+ *   node dist/cli.js project-mode [<project-uuid> full|annotate [--force]]
  */
 import { createPool } from './db.js';
 import { issueToken } from './auth.js';
+import { setProjectMode, listProjectModes } from './projectmode.js';
 
 const args = process.argv.slice(2);
 const cmd = args[0];
@@ -95,8 +97,33 @@ try {
       break;
     }
 
+    case 'project-mode': {
+      const [project, mode] = args.slice(1).filter((a) => !a.startsWith('--'));
+      if (!project) {
+        const rows = await listProjectModes(pool);
+        if (!rows.length) console.log('  every project is full (no restrictions set)');
+        for (const r of rows) {
+          console.log(`  ${r.projectId}  ${r.mode.padEnd(8)}  since ${r.changedAt.toISOString()}`);
+        }
+        break;
+      }
+      if (mode !== 'full' && mode !== 'annotate') {
+        throw new Error('usage: project-mode <project-uuid> full|annotate [--force]');
+      }
+      const out = await setProjectMode(pool, {
+        projectId: project,
+        mode,
+        force: args.includes('--force'),
+        by: process.env['USER'] ?? 'cli',
+        log: (line) => console.log(`  ${line}`),
+      });
+      console.log(`  ${out}`);
+      if (!out.startsWith('switched') && !out.startsWith('already')) process.exitCode = 1;
+      break;
+    }
+
     default:
-      console.error('usage: issue-token | revoke-token | list-tokens');
+      console.error('usage: issue-token | revoke-token | list-tokens | project-mode');
       process.exitCode = 1;
   }
 } finally {

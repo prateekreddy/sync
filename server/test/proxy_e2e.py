@@ -7,6 +7,10 @@ If that call is not gated, the whole gateway is decorative: an agent would simpl
 assign itself and proceed, which is the failure measured in docs/race2.py.
 
   GATEWAY=http://localhost:8788 PROJECT=<uuid> T1=.. T2=.. python3 proxy_e2e.py
+
+Section 7 runs when KEPT (a project switched with `cli project-mode <uuid>
+annotate`) and KEPT_ITEM (a work item in it) are also set, and is skipped
+otherwise. It leaves one comment, one notes entry and a state change on KEPT_ITEM.
 """
 import json, os, sys, time, urllib.error, urllib.request, uuid
 
@@ -136,6 +140,60 @@ except ValueError:
     email = ""
 check("proxied calls run as the agent's own Plane user, not the service account",
       email and email != "gateway@sync.local", email or str(who)[:120])
+
+print("\n7. a project kept by hand gets comments, state and notes — nothing else")
+KEPT, KEPT_ITEM = os.environ.get("KEPT"), os.environ.get("KEPT_ITEM")
+if not (KEPT and KEPT_ITEM):
+    print("  SKIP  set KEPT and KEPT_ITEM to run this section")
+else:
+    def call(name, **args):
+        return http(T1, "POST", "/v1/tools/call", {"name": name, "arguments": args})
+
+    def kept_refusal(st, body):
+        return st == 403 and body.get("error") == "FORBIDDEN" and body.get("mode") == "annotate"
+
+    st, states_raw = call("list_states", project_id=KEPT)
+    try:
+        states = json.loads(states_raw["content"][0]["text"])
+        states = states.get("results", states) if isinstance(states, dict) else states
+    except (KeyError, ValueError, IndexError):
+        states = []
+    by_group = {s.get("group"): s.get("id") for s in states}
+
+    st, b = call("create_issue", project_id=KEPT,
+                 issue_data={"name": f"must not exist {RUN}", "description_html": "<p>x</p>"})
+    check("create_issue is refused", kept_refusal(st, b), b.get("error", str(st)))
+    st, b = call("update_issue", project_id=KEPT, issue_id=KEPT_ITEM, issue_data={"assignees": []})
+    check("assignees are refused", kept_refusal(st, b), b.get("error", str(st)))
+    st, b = call("update_issue", project_id=KEPT, issue_id=KEPT_ITEM,
+                 issue_data={"description_html": "<p>overwritten</p>"})
+    check("a description write is refused", kept_refusal(st, b), b.get("error", str(st)))
+    if by_group.get("cancelled"):
+        st, b = call("update_issue", project_id=KEPT, issue_id=KEPT_ITEM,
+                     issue_data={"state": by_group["cancelled"]})
+        check("a move to Cancelled is refused", kept_refusal(st, b), b.get("error", str(st)))
+    st, b = call("update_issue", project_id=KEPT, issue_id=KEPT_ITEM,
+                 issue_data={"state": by_group.get("started") or by_group.get("unstarted")})
+    check("a state change needs no lease", st == 200, b.get("error", "allowed"))
+    st, b = call("update_issue", project_id=KEPT, issue_id=ITEM,
+                 issue_data={"state": by_group.get("started") or by_group.get("unstarted")})
+    check("the lease-free allowance does not reach an item in another project",
+          st != 200, b.get("error", str(st)))
+    st, b = call("add_issue_comment", project_id=KEPT, issue_id=KEPT_ITEM,
+                 comment_html=f"<p>proxy check {RUN}</p>")
+    check("comments are allowed", st == 200, b.get("error", "allowed"))
+    # The gateway's own tools over their routes, where a refusal is an HTTP status
+    # rather than an error result in a 200.
+    st, b = http(T1, "POST", "/v1/notes",
+                 {"projectId": KEPT, "workItemId": KEPT_ITEM, "text": f"proxy check {RUN}"})
+    check("notes are allowed", st == 200, b.get("error", "allowed"))
+    st, b = http(T1, "POST", "/v1/capture",
+                 {"projectId": KEPT, "title": f"must not exist {RUN}", "body": "nothing here"})
+    check("capture is refused", kept_refusal(st, b), b.get("error", str(st)))
+    st, b = http(T1, "POST", "/v1/link", {"projectId": PROJECT, "workItemId": ITEM,
+                                          "relation": "relates_to", "targets": [KEPT_ITEM]})
+    check("linking to a kept item from another project is refused", kept_refusal(st, b),
+          b.get("error", str(st)))
 
 print(f"\n{'ALL PASS' if ok else 'FAILURES PRESENT'}")
 sys.exit(0 if ok else 1)

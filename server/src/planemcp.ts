@@ -67,6 +67,17 @@ export interface PlaneMcpOpts {
 
 export class PlaneMcp {
   private sessions = new Map<string, Session>();
+  /**
+   * Spawns in flight, by identity.
+   *
+   * Without this two first calls for one identity — and parallel tool calls are
+   * the normal case — both spawned, the second overwrote the first in
+   * `sessions`, and the first child was never closed or reaped: one orphaned
+   * node process per burst, again after every idle reap.
+   */
+  private opening = new Map<string, Promise<Session>>();
+  /** When the catalogue last failed to load, so a dead child is not respawned per call. */
+  private catalogueFailedAt = 0;
   private catalogue: ToolSpec[] | null = null;
   private catalogueAt = 0;
   private reaper: NodeJS.Timeout;
@@ -88,11 +99,19 @@ export class PlaneMcp {
       hit.lastUsed = Date.now();
       return hit;
     }
+    const pending = this.opening.get(k);
+    if (pending) return pending;
+    const spawn = this.spawn(k, token).finally(() => this.opening.delete(k));
+    this.opening.set(k, spawn);
+    return spawn;
+  }
+
+  private async spawn(k: string, token: string): Promise<Session> {
 
     // Bound the process count. Evicting the least recently used is safe: sessions
     // are stateless, so the next call for that identity just respawns.
     const max = this.opts.maxSessions ?? 24;
-    while (this.sessions.size >= max) {
+    while (this.sessions.size + this.opening.size >= max) {
       const oldest = [...this.sessions.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
       if (!oldest) break;
       await this.close(oldest[0]);
@@ -167,7 +186,16 @@ export class PlaneMcp {
     } catch (err) {
       // A child that has died leaves a transport that will never recover; drop it
       // so the next call gets a fresh process instead of failing forever.
-      await this.close(this.key(token));
+      //
+      // Only when it is the child that failed. A protocol error — bad arguments,
+      // an unknown tool — is the child working correctly, and closing it there
+      // killed every other call in flight on it: all of one person's agents
+      // share a child, so one malformed call failed their neighbours' good ones.
+      // And only THIS session: by now a respawn may be registered under the
+      // same key, and closing by key would take that down instead.
+      const protocol = typeof (err as { code?: unknown })?.code === 'number' &&
+        (err as { code: number }).code <= -32600 && (err as { code: number }).code >= -32700;
+      if (!protocol && this.sessions.get(this.key(token)) === s) await this.close(this.key(token));
       throw new GatewayError('UPSTREAM', `Plane MCP tool "${name}" failed: ${String(err)}`, {
         tool: name,
       });

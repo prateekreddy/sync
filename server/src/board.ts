@@ -1,8 +1,10 @@
 import type { Pool } from './db.js';
 import { GatewayError } from './errors.js';
 import type { PlaneClient, State, WorkItem } from './plane.js';
+import { intakeWaiting } from './intake.js';
 import { resolve } from './query.js';
 import { readableId } from './view.js';
+import { modeOf } from './modes.js';
 import { classify, leasesOf, REPAIRABLE, REPAIR_CEILING, type DriftKind } from './reconcile.js';
 
 /**
@@ -16,7 +18,7 @@ import { classify, leasesOf, REPAIRABLE, REPAIR_CEILING, type DriftKind } from '
  * Neither is answerable from Plane alone.
  *
  * Buckets are exhaustive and disjoint, deliberately: done + held + ready +
- * blocked = total, so the numbers add up and nothing hides in an overlap. An
+ * inReview + blocked = total, so the numbers add up and nothing hides in an overlap. An
  * item in progress that nobody holds — a human working it, or a lagging mirror —
  * lands in `blocked`, because the gate will not offer it.
  */
@@ -31,6 +33,15 @@ export interface Progress {
   ready: number;
   /** Everything else: no description, drafts, blockers, unfinished children, flags. */
   blocked: number;
+  /**
+   * Finished by its author and waiting on a person, in the review state.
+   *
+   * Its own bucket because it is none of the others, and filing it under
+   * `blocked` — where it sat — made a board with six pull requests awaiting
+   * review read the same as one with six underspecified items. Those want
+   * opposite responses: one needs a reviewer, the other needs a writer.
+   */
+  inReview: number;
 }
 
 export interface ModuleProgress extends Progress {
@@ -99,6 +110,13 @@ export interface Board {
    */
   structure?: Structure;
   /**
+   * Requests waiting in intake that nobody has answered. Present only when
+   * there are some. They are in no bucket above and no other tool lists them —
+   * see intake.ts — so this is the one place a waiting request shows up without
+   * somebody going to look for it.
+   */
+  intakeWaiting?: number;
+  /**
    * Set only when the blocker budget ran out, which takes an extraordinary
    * number of simultaneously-ready items. It means `ready` is an upper bound and
    * `blocked` a lower one, rather than a count. Absent is the normal case and
@@ -140,6 +158,11 @@ export interface Board {
    * repair. Present only in that case, so it never becomes background noise.
    */
   driftUnrepaired?: string;
+  /**
+   * Present only for a project kept by hand (modes.ts), so a reader can tell
+   * "nothing is claimable here by design" from "nothing is ready".
+   */
+  mode?: { mode: 'annotate'; note: string };
 }
 
 const DONE = new Set<State['group']>(['completed', 'cancelled']);
@@ -224,8 +247,8 @@ function structureOf(
   return s;
 }
 
-/** The four buckets, named. Exhaustive and disjoint — see `Progress`. */
-export type Bucket = 'done' | 'held' | 'ready' | 'blocked';
+/** The five buckets, named. Exhaustive and disjoint — see `Progress`. */
+export type Bucket = 'done' | 'held' | 'ready' | 'inReview' | 'blocked';
 
 /**
  * Which bucket one item falls in.
@@ -244,9 +267,13 @@ export function bucketOf(
   groupOf: Map<string, State['group']>,
   held: (id: string) => boolean,
   reasons: (i: WorkItem) => string[],
+  inReview: (i: WorkItem) => boolean = () => false,
 ): Bucket {
   if (DONE.has(groupOf.get(item.state) as State['group'])) return 'done';
+  // Before review: an item claimed back to address review feedback is being
+  // worked, whatever column it has not yet left.
   if (held(item.id)) return 'held';
+  if (inReview(item)) return 'inReview';
   return reasons(item).length === 0 ? 'ready' : 'blocked';
 }
 
@@ -255,9 +282,10 @@ const tally = (
   groupOf: Map<string, State['group']>,
   held: (id: string) => boolean,
   reasons: (i: WorkItem) => string[],
+  inReview: (i: WorkItem) => boolean,
 ): Progress => {
-  const p: Progress = { total: items.length, done: 0, held: 0, ready: 0, blocked: 0 };
-  for (const i of items) p[bucketOf(i, groupOf, held, reasons)]++;
+  const p: Progress = { total: items.length, done: 0, held: 0, ready: 0, blocked: 0, inReview: 0 };
+  for (const i of items) p[bucketOf(i, groupOf, held, reasons, inReview)]++;
   return p;
 };
 
@@ -272,23 +300,44 @@ export async function board(
     capabilities?: string[] | undefined;
   },
 ): Promise<Board> {
-  const [{ all, ctx, groupOf, reasons, blockersUnchecked }, modules] = await Promise.all([
+  const [{ all, ctx, groupOf, reasons, inReview, blockersUnchecked }, modules, waiting] = await Promise.all([
     resolve(plane, pool, {
       projectId: opts.projectId,
       viewer: opts.viewer,
       ...(opts.capabilities?.length ? { capabilities: opts.capabilities } : {}),
     }),
-    plane.modules(opts.projectId).catch(() => []),
+    // Only "modules are switched off here" is tolerated. A blanket catch turned
+    // any failure — a 429, a timeout — into "this project has no modules" and
+    // reported every item as unfiled, twenty lines above a comment warning
+    // against exactly that.
+    plane.modules(opts.projectId).catch((err: unknown) => {
+      if (err instanceof GatewayError && (err.code === 'NOT_FOUND' || err.code === 'INVALID')) {
+        return [];
+      }
+      throw err;
+    }),
+    // Project-wide only, and never able to fail the board it rides on.
+    opts.moduleId ? null : intakeWaiting(plane, opts.projectId),
   ]);
 
   const wanted = opts.moduleId ? modules.filter((m) => m.id === opts.moduleId) : modules;
+  // An id naming nothing used to answer with no modules and the whole project's
+  // totals, which reads as a real, empty module.
+  if (opts.moduleId && wanted.length === 0) {
+    throw new GatewayError('NOT_FOUND', 'No such module in this project', { moduleId: opts.moduleId });
+  }
 
   // Read-only, and cheap: both sides are already in hand. Only project-wide,
   // like `structure` and for the same reason -- scoped to one module the lease
   // rows outside it would all read as drift.
-  const found = opts.moduleId
+  // A project kept by hand has no leases, so every started item would read as
+  // drift that nobody is supposed to repair.
+  const restricted = (await modeOf(pool, opts.projectId)) === 'annotate';
+  const found = opts.moduleId || restricted
     ? []
-    : classify(all, await leasesOf(pool, opts.projectId), (id) => groupOf.get(id));
+    : classify(all, await leasesOf(pool, opts.projectId), (id) => groupOf.get(id), (i) =>
+        inReview(i as WorkItem),
+      );
   const drift = found.reduce(
     (acc, d) => ({ ...acc, [d.kind]: (acc[d.kind] ?? 0) + 1 }),
     {} as Record<DriftKind, number>,
@@ -325,7 +374,7 @@ export async function board(
   const moduleProgress = membership.map(({ m, ids }) => {
     for (const id of ids) filed.add(id);
     const items = [...ids].map((id) => byId.get(id)).filter((i): i is WorkItem => Boolean(i));
-    return { moduleId: m.id, name: m.name, ...tally(items, groupOf, held, reasons) };
+    return { moduleId: m.id, name: m.name, ...tally(items, groupOf, held, reasons, inReview) };
   });
 
   return {
@@ -334,13 +383,25 @@ export async function board(
     // Only meaningful across the whole board; a single-module view would call
     // everything else unfiled, which would be a lie about the project.
     unfiled: opts.moduleId
-      ? { total: 0, done: 0, held: 0, ready: 0, blocked: 0 }
-      : tally(all.filter((i) => !filed.has(i.id)), groupOf, held, reasons),
-    project: tally(all, groupOf, held, reasons),
+      ? { total: 0, done: 0, held: 0, ready: 0, blocked: 0, inReview: 0 }
+      : tally(all.filter((i) => !filed.has(i.id)), groupOf, held, reasons, inReview),
+    project: tally(all, groupOf, held, reasons, inReview),
     // Only project-wide. Scoped to one module, `filed` holds that module's members
     // alone, so every item outside it would be reported unplaced — a number that
     // is not merely incomplete but wrong.
     ...(opts.moduleId ? {} : { structure: structureOf(all, filed, groupOf) }),
+    ...(restricted
+      ? {
+          mode: {
+            mode: 'annotate' as const,
+            note:
+              'Kept by hand. Agents may comment, change state (not to Cancelled) and keep notes ' +
+              'with the notes tool. Nothing here is offered by next or can be claimed, whatever ' +
+              'the ready count says.',
+          },
+        }
+      : {}),
+    ...(waiting ? { intakeWaiting: waiting } : {}),
     ...(blockersUnchecked ? { blockersUnchecked } : {}),
     ...(Object.keys(drift).length ? { drift: drift as Record<DriftKind, number> } : {}),
     ...(wouldRepair > REPAIR_CEILING

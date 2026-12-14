@@ -51,6 +51,8 @@ let fetched: string[] = [];
 
 function fakePlane(over: Fake = {}): PlaneClient {
   return {
+    // No project is restricted here; modes are annotate.test.ts's subject.
+    checkWrite: async () => {},
     states: async (p: string) => {
       fetched.push(`states:${p}`);
       return p === PROJECT

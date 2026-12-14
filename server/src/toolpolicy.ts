@@ -2,6 +2,8 @@ import type { Pool } from './db.js';
 import type { Actor } from './auth.js';
 import { GatewayError } from './errors.js';
 import { heldBy } from './lease.js';
+import { effectsOfFields, modeOf, targetsOfFields, type Effect, type Write } from './modes.js';
+import type { PlaneClient } from './plane.js';
 
 /**
  * What an agent may do with Plane's own tools.
@@ -36,6 +38,10 @@ const DESTRUCTIVE = new Set([
   'update_state',
   'create_state',
   'delete_label',
+  // Renaming is deleting by another name: the gate matches blocking labels by
+  // what they are called, so renaming `needs-human` un-gates every item
+  // carrying it in one call.
+  'update_label',
   'delete_cycle',
   'delete_module',
   'delete_issue_type',
@@ -49,6 +55,73 @@ export const DESTRUCTIVE_CAPABILITY = 'destructive';
 export interface PolicyContext {
   pool: Pool;
   actor: Actor;
+  /**
+   * The gateway's REST client, whose installed write check decides what a
+   * restricted project permits (modes.ts). The same check every gateway write
+   * goes through, asked here about a write Plane's MCP server will make — so the
+   * two halves of the tool surface cannot disagree about a project.
+   */
+  plane?: PlaneClient;
+  /** The project the call is addressed to, as the caller resolved it. */
+  projectId?: string | null;
+}
+
+/**
+ * What one of Plane's own tools would write, or null for a read.
+ *
+ * Every upstream tool is either named here or falls to 'other', which a
+ * restricted project refuses: Plane's MCP catalogue is refreshed from the child
+ * process, so a tool added upstream arrives here unannounced, and an allowlist
+ * is the only shape that does not grant it by default.
+ */
+export function writeOfTool(
+  name: string,
+  args: Record<string, unknown>,
+  projectId: string | null,
+): Write | null {
+  if (/^(get|list)_/.test(name)) return null;
+  const data =
+    args['issue_data'] && typeof args['issue_data'] === 'object'
+      ? (args['issue_data'] as Record<string, unknown>)
+      : {};
+  const ids = (k: string) =>
+    Array.isArray(args[k]) ? (args[k] as unknown[]).filter((x): x is string => typeof x === 'string') : [];
+  const w = (effects: Effect[], extra: Partial<Write> = {}): Write => ({
+    projectId,
+    effects,
+    what: name,
+    ...extra,
+  });
+
+  switch (name) {
+    case 'add_issue_comment':
+      return w(['comment']);
+    case 'update_issue':
+      return w(effectsOfFields(data), {
+        state: data['state'] ?? data['state_id'],
+        targets: targetsOfFields(data),
+      });
+    case 'create_issue':
+      return w(['create'], { targets: targetsOfFields(data) });
+    case 'add_cycle_issues':
+    case 'add_module_issues':
+      return w(['membership'], { targets: ids('issues') });
+    case 'delete_cycle_issue':
+    case 'delete_module_issue':
+    case 'transfer_cycle_issues':
+      return w(['membership']);
+    case 'create_worklog':
+    case 'update_worklog':
+    case 'delete_worklog':
+      return w(['worklog']);
+    case 'create_project':
+      // Names no project and touches none that exists.
+      return { projectId: null, effects: ['structure'], what: name };
+  }
+  if (/^(create|update|delete)_(cycle|module|label|state|issue_type)$/.test(name)) {
+    return w(['structure']);
+  }
+  return w(['other']);
 }
 
 /**
@@ -68,7 +141,28 @@ export async function checkToolCall(
     );
   }
 
+  // What a restricted project permits, asked of the same check every gateway
+  // write goes through. Before the lease rule below, because a restricted
+  // project has no leases and the rule's answer would be the wrong refusal.
+  const projectId = ctx.projectId ?? null;
+  const write = writeOfTool(name, args, projectId);
+  if (write && ctx.plane) await ctx.plane.checkWrite(write);
+
   if (name !== 'update_issue') return args;
+
+  // A state change in a restricted project needs no lease — there are none
+  // there to hold. The write check above has already refused every other field
+  // and a move to Cancelled. What it cannot see is whether the item is in the
+  // project the call names, so that is asked here: a lease-free state write
+  // addressed to a restricted project must not land on an item elsewhere.
+  if (write && ctx.plane && projectId && (await modeOf(ctx.pool, projectId)) === 'annotate') {
+    const issueId = args['issue_id'];
+    if (typeof issueId !== 'string') {
+      throw new GatewayError('INVALID', 'update_issue requires issue_id', { tool: name });
+    }
+    await ctx.plane.getWorkItem(projectId, issueId);
+    return args;
+  }
 
   const data = args['issue_data'];
   if (!data || typeof data !== 'object') return args;

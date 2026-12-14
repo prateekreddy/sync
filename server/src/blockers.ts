@@ -110,10 +110,21 @@ export async function openBlockers(
   const blockers = await Promise.all(
     edges.map(async (b) => {
       const hit = known.get(b.issue_id);
-      const item = hit ?? (await plane.getWorkItem(b.project_id ?? projectId, b.issue_id).catch(() => null));
+      const home = b.project_id ?? projectId;
+      const item = hit ?? (await plane.getWorkItem(home, b.issue_id).catch(() => null));
+      // A blocker in ANOTHER project has a state id this project's table has
+      // never heard of, so it read as "unknown group", which counts as open —
+      // forever, however finished the blocker was. Its group has to come from
+      // its own project's states.
+      const group =
+        item && home !== projectId && !groupOf.has(item.state)
+          ? await plane.stateGroupOf(home, item.state).catch(() => undefined)
+          : item
+            ? groupOf.get(item.state)
+            : undefined;
       // Paired with the edge, not just collected: an unreadable blocker has no
       // item to name itself with, and its id is the only handle left.
-      return { id: b.issue_id, item };
+      return { id: b.issue_id, item, group };
     }),
   );
 
@@ -122,10 +133,9 @@ export async function openBlockers(
   // costs a run and produces something a human then has to review.
   // An unrecognised state group counts as open for the same reason an unreadable
   // blocker does — the two failures are the same one seen from either end.
-  const open = blockers.filter(({ item }) => {
+  const open = blockers.filter(({ item, group }) => {
     if (!item) return true;
-    const g = groupOf.get(item.state);
-    return g === undefined || !DONE.has(g);
+    return group === undefined || !DONE.has(group);
   });
   if (open.length === 0) return [];
 
@@ -202,16 +212,28 @@ export async function blockerPass(
   const within = candidates.slice(0, budget);
   const reasons = new Map<string, string[]>();
 
+  // Lookups that failed, counted with the ones never made. They were counted
+  // with neither: a rate-limit burst during `board` reported every blocked item
+  // it could not read as ready, with `blockersUnchecked` absent — the clean pass
+  // this module exists to stop a truncated one being mistaken for.
+  let failed = 0;
   const found = await pooled(within, CONCURRENCY, async (item) => {
     // A project-wide read must not fail because one item's relations are
     // unreadable. Treated as "nothing known to block it", which matches what the
     // browse path did before this existed and leaves claim to be the strict one.
     const rel = await plane.relations(projectId, item.id).catch(() => null);
-    if (!rel) return [item.id, [] as string[]] as const;
+    if (!rel) {
+      failed++;
+      return [item.id, [] as string[]] as const;
+    }
     return [item.id, await openBlockers(plane, projectId, item.id, rel, groupOf, ctx)] as const;
   });
 
   for (const [id, why] of found) if (why.length) reasons.set(id, why);
 
-  return { reasons, checked: within.length, unchecked: candidates.length - within.length };
+  return {
+    reasons,
+    checked: within.length - failed,
+    unchecked: candidates.length - within.length + failed,
+  };
 }

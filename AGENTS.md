@@ -70,8 +70,9 @@ the best case you probed. Then say where it was measured.
 ## Working on this repo
 
 - `server/` is the gateway, `mcp/` the stdio bridge, `deploy/` the stack.
-- `cd server && npm test` before proposing changes. The lease tests need Postgres;
-  `deploy/docker-compose.yml` provides it.
+- `cd server && npm test` before proposing changes. The lease tests need Postgres
+  on `localhost:15432`; the one-container recipe is in README § Development. The
+  deployed stack publishes no database port, so it does not provide one.
 - Changes to the tool surface must keep `server/test/proxy_e2e.py` passing. It is
   the check that Plane's own tools cannot be used to bypass the lease, which is
   the one invariant this project exists to hold.
